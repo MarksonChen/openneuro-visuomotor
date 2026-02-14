@@ -10,6 +10,15 @@ Refs (HF docs): Sam3VideoModel/Sam3VideoProcessor streaming mode:
 - add_text_prompt(...)
 - per-frame: model(inference_session=..., frame=inputs.pixel_values[0], reverse=False)
 - postprocess_outputs(..., original_sizes=inputs.original_sizes)
+
+Setup:
+uv init --python 3.12
+uv add "transformers[torch]" opencv-python pillow numpy av
+uvx hf auth login
+uv sync
+cd demo
+uv run python sam3_live_pcs.py --source 1 --height 360  # Webcam
+uv run python sam3_live_pcs.py --source tcp://127.0.0.1:8090 --use_pyav --height 360  # ffmpeg TCP
 """
 
 import argparse
