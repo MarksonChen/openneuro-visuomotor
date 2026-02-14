@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Live SAM3 Video (PCS) demo:
-1) Capture frames from webcam
+1) Capture frames from webcam OR a URL (e.g., tcp://127.0.0.1:8090)
 2) Run SAM3 Video streaming inference with text prompts
 3) Overlay instance masks + boxes + labels in real time
 
@@ -13,11 +13,12 @@ Refs (HF docs): Sam3VideoModel/Sam3VideoProcessor streaming mode:
 
 Setup:
 uv init --python 3.12
-uv add "transformers[torch]" opencv-python pillow numpy
+uv add "transformers[torch]" opencv-python pillow numpy av
 uvx hf auth login
 uv sync
 cd demo
-uv run python sam3_live_pcs.py --source 0 --height 336
+uv run python sam3_live_pcs.py --source 1 --height 360  # Webcam
+uv run python sam3_live_pcs.py --source tcp://127.0.0.1:8090 --use_pyav --height 360  # ffmpeg TCP
 """
 
 import argparse
@@ -26,7 +27,8 @@ import numpy as np
 import cv2
 import torch
 from PIL import Image
-from transformers import Sam3VideoModel, Sam3VideoProcessor, Sam3VideoConfig
+from transformers import Sam3VideoModel, Sam3VideoProcessor
+
 
 def get_device(device_str: str) -> torch.device:
     if device_str == "auto":
@@ -45,16 +47,47 @@ def get_dtype(device: torch.device) -> torch.dtype:
         return torch.float16
     return torch.float32
 
-def center_crop_and_resize(frame_bgr, size: int):
-    """Center-crop to square, then resize to size×size."""
+
+def open_cv_source(source: str):
+    # If source is digit -> webcam index, else treat as URL/path
+    if source.isdigit():
+        cap = cv2.VideoCapture(int(source))
+    else:
+        cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        return None
+    return cap
+
+
+def frames_from_cv2(cap):
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            yield None
+            continue
+        yield frame
+
+
+def frames_from_pyav(url: str, format_hint: str = "mpegts"):
+    import av  # pip install av
+    container = av.open(url, format=format_hint)
+    stream = container.streams.video[0]
+    stream.thread_type = "AUTO"
+    for packet in container.demux(stream):
+        for frame in packet.decode():
+            yield frame.to_ndarray(format="bgr24")
+
+
+def resize_keep_aspect(frame_bgr, target_height: int):
+    if target_height <= 0:
+        return frame_bgr
     h, w = frame_bgr.shape[:2]
-    side = min(h, w)
-    x0 = (w - side) // 2
-    y0 = (h - side) // 2
-    cropped = frame_bgr[y0:y0 + side, x0:x0 + side]
-    if side != size:
-        cropped = cv2.resize(cropped, (size, size), interpolation=cv2.INTER_AREA)
-    return cropped
+    if h == target_height:
+        return frame_bgr
+    scale = target_height / float(h)
+    new_w = int(round(w * scale))
+    return cv2.resize(frame_bgr, (new_w, target_height), interpolation=cv2.INTER_AREA)
+
 
 def make_prompt_colors(prompts):
     # BGR palette
@@ -93,8 +126,6 @@ def overlay_instances(
     boxes = processed["boxes"]
     masks = processed["masks"]
     prompt_to_obj_ids = processed.get("prompt_to_obj_ids", {}) or {}
-
-    print(obj_ids, scores)
 
     # Torch -> numpy
     if torch.is_tensor(obj_ids):
@@ -163,67 +194,33 @@ def overlay_instances(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", default="0", help="Webcam index (e.g. 0, 1).")
-    ap.add_argument("--height", type=int, default=336, help="Target height (rounded down to multiple of 336 for ViT window alignment).")
+    ap.add_argument("--source", default="0", help="Webcam index (e.g. 0) OR URL (e.g. tcp://127.0.0.1:8090).")
+    ap.add_argument("--use_pyav", action="store_true", help="Use PyAV for URL sources (recommended for tcp mpegts).")
+    ap.add_argument("--pyav_format", default="mpegts", help="PyAV format hint for URL sources (default: mpegts).")
+    ap.add_argument("--height", type=int, default=360, help="Resize input to this height for speed (0 = no resize).")
     ap.add_argument("--device", default="auto", help="auto|cuda|cpu|mps")
-    ap.add_argument("--prompts", nargs="+", default=["hand", "head", "eye", "human"])
+    ap.add_argument("--prompts", nargs="+", default=["hand", "head", "eye"])
     ap.add_argument("--alpha", type=float, default=0.45)
     ap.add_argument("--score_thresh", type=float, default=0.4)
     ap.add_argument("--max_per_prompt", type=int, default=6)
-    ap.add_argument("--cam_res", nargs=2, type=int, default=[1280, 720], metavar=("W", "H"), help="Webcam resolution (default: 1280 720).")
     ap.add_argument("--no_display", action="store_true", help="Disable cv2.imshow (headless).")
     ap.add_argument("--out", default="", help="Optional output video file path (e.g., out.mp4).")
     args = ap.parse_args()
 
     device = get_device(args.device)
     dtype = get_dtype(device)
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.set_float32_matmul_precision("high")
     print(f"[info] device={device} dtype={dtype} prompts={args.prompts}")
-    print(f"[info] requested height={args.height}")
 
     # Load SAM3 Video
-    # SAM3 ViT uses windowed attention (window=24, patch=14).  Image size must
-    # be a multiple of patch_size=14.  Sizes where (patches % 24) is very small
-    # (e.g. 350 → 25 patches, remainder 1) cause severe zero-padding inside
-    # window_partition that destroys attention features.  Safe choices:
-    #   336 (24×24, 0 padding), 560 (40×40, moderate), 672 (48×48, 0 padding)
-    PATCH = 14
-    WINDOW = 24
-    TARGET = max(WINDOW * PATCH, (args.height // PATCH) * PATCH)
-    patches = TARGET // PATCH
-    remainder = patches % WINDOW
-    if 0 < remainder <= 8:
-        # Severe padding territory — snap down to nearest clean window boundary
-        TARGET = (patches - remainder) * PATCH
-    print(f"[info] image_size TARGET={TARGET} ({TARGET // PATCH}×{TARGET // PATCH} patches)")
-
-    config = Sam3VideoConfig.from_pretrained("facebook/sam3")
-    config.image_size = TARGET  # <-- biggest speed lever
-
-    config.score_threshold_detection = 0.15   # default 0.5 :contentReference[oaicite:3]{index=3}
-    config.new_det_thresh = 0.35             # default 0.7 :contentReference[oaicite:4]{index=4}
-    config.max_num_objects = 64              # keep it sane for live
-
-    model = Sam3VideoModel.from_pretrained(
-        "facebook/sam3",
-        config=config,
-        # attn_implementation="sdpa",
-    ).to(device, dtype=dtype)
-
+    model = Sam3VideoModel.from_pretrained("facebook/sam3").to(device, dtype=dtype)
     model.eval()
-    processor = Sam3VideoProcessor.from_pretrained(
-        "facebook/sam3",
-        size={"height": TARGET, "width": TARGET},
-    )
+    processor = Sam3VideoProcessor.from_pretrained("facebook/sam3")
 
     # Streaming session + prompts
     inference_session = processor.init_video_session(
         inference_device=device,
-        processing_device=device,           # was "cpu"
-        inference_state_device=device,       # optional but often helps avoid transfers
-        video_storage_device="cpu",          # keep on CPU to save VRAM; try device if you have VRAM
+        processing_device="cpu",
+        video_storage_device="cpu",
         dtype=dtype,
     )
     inference_session = processor.add_text_prompt(inference_session=inference_session, text=args.prompts)
@@ -231,24 +228,27 @@ def main():
     prompt_colors = make_prompt_colors(args.prompts)
 
     # Input source
-    src = int(args.source) if args.source.isdigit() else args.source
-    cap = cv2.VideoCapture(src)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.cam_res[0])
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.cam_res[1])
-    cap.set(cv2.CAP_PROP_FPS, 24)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open '{args.source}' via OpenCV.")
+    cap = None
+    if args.use_pyav and not args.source.isdigit():
+        frame_iter = frames_from_pyav(args.source, format_hint=args.pyav_format)
+    else:
+        cap = open_cv_source(args.source)
+        if cap is None:
+            raise RuntimeError(
+                f"Could not open '{args.source}' via OpenCV. "
+                f"Try --use_pyav and `pip install av` (especially for tcp:// streams)."
+            )
+        frame_iter = frames_from_cv2(cap)
 
     writer = None
     fps_ema = None
 
     try:
-        while True:
-            ok, frame_bgr = cap.read()
-            if not ok:
+        for frame_bgr in frame_iter:
+            if frame_bgr is None:
                 continue
 
-            frame_bgr = center_crop_and_resize(frame_bgr, TARGET)
+            frame_bgr = resize_keep_aspect(frame_bgr, args.height)
 
             # Convert to PIL RGB for processor
             frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -304,7 +304,8 @@ def main():
                     break
 
     finally:
-        cap.release()
+        if cap is not None:
+            cap.release()
         if writer is not None:
             writer.release()
         cv2.destroyAllWindows()
