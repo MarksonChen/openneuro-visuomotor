@@ -17,8 +17,9 @@ uv add "transformers[torch]" opencv-python pillow numpy av
 uvx hf auth login
 uv sync
 cd demo
-uv run python sam3_live_pcs.py --source 1 --height 360  # Webcam
-uv run python sam3_live_pcs.py --source tcp://127.0.0.1:8090 --use_pyav --height 360  # ffmpeg TCP
+uv run python sam3_live_pcs.py --source 0 --resolution 336   # Webcam (fastest, ~9x vs default)
+uv run python sam3_live_pcs.py --source 0 --resolution 560   # Webcam (balanced)
+uv run python sam3_live_pcs.py --source tcp://127.0.0.1:8090 --use_pyav --resolution 336  # ffmpeg TCP
 """
 
 import argparse
@@ -27,7 +28,7 @@ import numpy as np
 import cv2
 import torch
 from PIL import Image
-from transformers import Sam3VideoModel, Sam3VideoProcessor
+from transformers import Sam3VideoConfig, Sam3VideoModel, Sam3VideoProcessor
 
 
 def get_device(device_str: str) -> torch.device:
@@ -44,7 +45,7 @@ def get_dtype(device: torch.device) -> torch.dtype:
     if device.type == "cuda":
         return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     if device.type == "mps":
-        return torch.float16
+        return torch.float32  # float16 causes NaN in tracker mask decoder on MPS
     return torch.float32
 
 
@@ -56,6 +57,9 @@ def open_cv_source(source: str):
         cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         return None
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FPS, 24)
     return cap
 
 
@@ -78,15 +82,16 @@ def frames_from_pyav(url: str, format_hint: str = "mpegts"):
             yield frame.to_ndarray(format="bgr24")
 
 
-def resize_keep_aspect(frame_bgr, target_height: int):
-    if target_height <= 0:
-        return frame_bgr
+def center_crop_and_resize(frame_bgr, target_res: int):
+    """Center-crop to the largest square, then resize to target_res x target_res."""
     h, w = frame_bgr.shape[:2]
-    if h == target_height:
-        return frame_bgr
-    scale = target_height / float(h)
-    new_w = int(round(w * scale))
-    return cv2.resize(frame_bgr, (new_w, target_height), interpolation=cv2.INTER_AREA)
+    side = min(h, w)
+    y0 = (h - side) // 2
+    x0 = (w - side) // 2
+    cropped = frame_bgr[y0 : y0 + side, x0 : x0 + side]
+    if side == target_res:
+        return cropped
+    return cv2.resize(cropped, (target_res, target_res), interpolation=cv2.INTER_AREA)
 
 
 def make_prompt_colors(prompts):
@@ -136,7 +141,7 @@ def overlay_instances(
         boxes = boxes.detach().cpu().numpy()
     if torch.is_tensor(masks):
         masks = masks.detach().cpu().numpy()
-
+    
     # Build obj_id -> prompt
     obj_id_to_prompt = {}
     for prompt, ids in prompt_to_obj_ids.items():
@@ -197,7 +202,9 @@ def main():
     ap.add_argument("--source", default="0", help="Webcam index (e.g. 0) OR URL (e.g. tcp://127.0.0.1:8090).")
     ap.add_argument("--use_pyav", action="store_true", help="Use PyAV for URL sources (recommended for tcp mpegts).")
     ap.add_argument("--pyav_format", default="mpegts", help="PyAV format hint for URL sources (default: mpegts).")
-    ap.add_argument("--height", type=int, default=360, help="Resize input to this height for speed (0 = no resize).")
+    ap.add_argument("--resolution", type=int, default=336, help="Model input resolution (must be divisible by 14). 336=fastest, 560=balanced, 1008=default.")
+    ap.add_argument("--det_thresh", type=float, default=0.5, help="Min detection confidence to keep (score_threshold_detection).")
+    ap.add_argument("--new_det_thresh", type=float, default=0.7, help="Min confidence to add a detection as a new tracked object.")
     ap.add_argument("--device", default="auto", help="auto|cuda|cpu|mps")
     ap.add_argument("--prompts", nargs="+", default=["hand", "head", "eye"])
     ap.add_argument("--alpha", type=float, default=0.45)
@@ -209,12 +216,19 @@ def main():
 
     device = get_device(args.device)
     dtype = get_dtype(device)
-    print(f"[info] device={device} dtype={dtype} prompts={args.prompts}")
+    target_res = args.resolution
+    assert target_res % 14 == 0, f"--resolution must be divisible by 14 (patch_size), got {target_res}"
+    print(f"[info] device={device} dtype={dtype} resolution={target_res} prompts={args.prompts}")
 
-    # Load SAM3 Video
-    model = Sam3VideoModel.from_pretrained("facebook/sam3").to(device, dtype=dtype)
+    # Load SAM3 Video with overridden image_size for speed
+    config = Sam3VideoConfig.from_pretrained("facebook/sam3")
+    config.image_size = target_res  # propagates to detector + tracker configs
+    config.score_threshold_detection = args.det_thresh
+    config.new_det_thresh = args.new_det_thresh
+    model = Sam3VideoModel.from_pretrained("facebook/sam3", config=config).to(device, dtype=dtype)
     model.eval()
-    processor = Sam3VideoProcessor.from_pretrained("facebook/sam3")
+    processor = Sam3VideoProcessor.from_pretrained("facebook/sam3", target_size=target_res)
+    processor.image_processor.size = {"height": target_res, "width": target_res}
 
     # Streaming session + prompts
     inference_session = processor.init_video_session(
@@ -248,7 +262,9 @@ def main():
             if frame_bgr is None:
                 continue
 
-            frame_bgr = resize_keep_aspect(frame_bgr, args.height)
+            # Keep original frame for display, center-crop+resize for model
+            display_bgr = frame_bgr
+            frame_bgr = center_crop_and_resize(frame_bgr, target_res)
 
             # Convert to PIL RGB for processor
             frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -257,6 +273,7 @@ def main():
             t0 = time.time()
 
             inputs = processor(images=frame_pil, device=device, return_tensors="pt")
+            print(f"[debug] pixel_values shape={inputs.pixel_values.shape} dtype={inputs.pixel_values.dtype} original_sizes={inputs.original_sizes}")
 
             with torch.inference_mode():
                 model_outputs = model(
@@ -265,19 +282,46 @@ def main():
                     reverse=False,
                 )
 
+            raw_masks = model_outputs["obj_id_to_mask"]
+            raw_scores = model_outputs["obj_id_to_score"]
+
+            # Purge objects with NaN or all-negative masks (dead tracklets).
+            # In streaming mode the upstream hotstart cleanup is disabled,
+            # so these would accumulate forever and cause new duplicates.
+            dead_ids = [
+                oid for oid, m in raw_masks.items()
+                if m.isnan().any() or (m <= 0).all()
+            ]
+            for oid in dead_ids:
+                inference_session.remove_object(oid, strict=False)
+                raw_masks.pop(oid, None)
+                raw_scores.pop(oid, None)
+
             processed = processor.postprocess_outputs(
                 inference_session,
                 model_outputs,
                 original_sizes=inputs.original_sizes,  # required for streaming inference
             )
+            print(f"[debug] postprocess: {len(processed['object_ids'])} objects | scores={processed['scores']}")
 
-            vis = overlay_instances(
+            # Overlay on the cropped model-input frame
+            vis_crop = overlay_instances(
                 frame_bgr,
                 processed,
                 prompt_colors=prompt_colors,
                 alpha=args.alpha,
                 score_thresh=args.score_thresh,
                 max_per_prompt=args.max_per_prompt,
+            )
+
+            # Place cropped overlay back into the original frame
+            dh, dw = display_bgr.shape[:2]
+            side = min(dh, dw)
+            y0 = (dh - side) // 2
+            x0 = (dw - side) // 2
+            vis = display_bgr.copy()
+            vis[y0 : y0 + side, x0 : x0 + side] = cv2.resize(
+                vis_crop, (side, side), interpolation=cv2.INTER_LINEAR
             )
 
             # FPS display
