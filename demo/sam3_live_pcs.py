@@ -27,8 +27,7 @@ import numpy as np
 import cv2
 import torch
 from PIL import Image
-from transformers import Sam3VideoModel, Sam3VideoProcessor
-
+from transformers import Sam3VideoModel, Sam3VideoProcessor, Sam3VideoConfig
 
 def get_device(device_str: str) -> torch.device:
     if device_str == "auto":
@@ -209,18 +208,37 @@ def main():
 
     device = get_device(args.device)
     dtype = get_dtype(device)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     print(f"[info] device={device} dtype={dtype} prompts={args.prompts}")
 
     # Load SAM3 Video
-    model = Sam3VideoModel.from_pretrained("facebook/sam3").to(device, dtype=dtype)
+    TARGET = 560  # try 560 -> 448 -> 384 until you like the speed/quality tradeoff
+    config = Sam3VideoConfig.from_pretrained("facebook/sam3")
+    config.image_size = TARGET  # <-- biggest speed lever
+    # Optional but recommended: cap how many objects it will track
+    config.max_num_objects = 16  # default is huge; you do NOT want 10000 in live mode
+    config.score_threshold_detection = 0.6
+
+    model = Sam3VideoModel.from_pretrained(
+        "facebook/sam3",
+        config=config,
+        # attn_implementation="sdpa",
+    ).to(device, dtype=dtype)
+
     model.eval()
-    processor = Sam3VideoProcessor.from_pretrained("facebook/sam3")
+    processor = Sam3VideoProcessor.from_pretrained(
+        "facebook/sam3",
+        size={"height": TARGET, "width": TARGET},
+    )
 
     # Streaming session + prompts
     inference_session = processor.init_video_session(
         inference_device=device,
-        processing_device="cpu",
-        video_storage_device="cpu",
+        processing_device=device,           # was "cpu"
+        inference_state_device=device,       # optional but often helps avoid transfers
+        video_storage_device="cpu",          # keep on CPU to save VRAM; try device if you have VRAM
         dtype=dtype,
     )
     inference_session = processor.add_text_prompt(inference_session=inference_session, text=args.prompts)
