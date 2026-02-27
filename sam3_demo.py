@@ -16,10 +16,9 @@ uv init --python 3.12
 uv add "transformers[torch]" opencv-python pillow numpy av
 uvx hf auth login
 uv sync
-cd demo
-uv run python sam3_live_pcs.py --source 0 --resolution 336   # Webcam (fastest, ~9x vs default)
-uv run python sam3_live_pcs.py --source 0 --resolution 560   # Webcam (balanced)
-uv run python sam3_live_pcs.py --source tcp://127.0.0.1:8090 --use_pyav --resolution 336  # ffmpeg TCP
+uv run python sam3_demo.py --source 0 --resolution 336   # Webcam (fastest, ~9x vs default)
+uv run python sam3_demo.py --source 0 --resolution 560   # Webcam (balanced)
+uv run python sam3_demo.py --source tcp://127.0.0.1:8090 --use_pyav --resolution 336  # ffmpeg TCP
 """
 
 import argparse
