@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """
-Live SAM3 Video (PCS) demo:
-1) Capture frames from webcam OR a URL (e.g., tcp://127.0.0.1:8090)
-2) Run SAM3 Video streaming inference with text prompts
-3) Overlay instance masks + boxes + labels in real time
+Live SAM3 Video (PCS) demo — text-prompted instance segmentation on webcam.
 
-Setup:
-uv init --python 3.12
-uv add "transformers[torch]" opencv-python pillow numpy
-uvx hf auth login
-uv sync
-uv run python sam3_demo.py --source 0 --resolution 336   # Webcam (fastest, ~9x vs default)
-uv run python sam3_demo.py --source 0 --resolution 336 --no_overlay --no_display
-uv run python sam3_demo.py --source 0 --resolution 560   # Webcam (balanced)
+- Capture frames from webcam or URL (e.g., tcp://127.0.0.1:8090)
+- SAM3 Video streaming inference with text prompts (hand, head, eye, …)
+- Overlay instance masks + bounding boxes + labels in real time
+- Periodic session restart to keep memory bounded on long runs
+
+Notes:
+- Resolution must be divisible by 14. Lower = faster, higher = better quality.
+- Session TTL controls how often the tracker resets (default: every frame).
+
+Run:
+uv run sam3_demo.py --source 0 --resolution 336
+# balanced quality
+uv run sam3_demo.py --source 0 --resolution 560
+# headless / benchmark (no GUI, no overlay)
+uv run sam3_demo.py --source 0 --resolution 336 --no_overlay --no_display
+# save output
+uv run sam3_demo.py --source 0 --out out.mp4
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ import cv2
 
 from sam3_stream import SAM3Result, SAM3Stream
 from utils import (
+    auto_device,
     FPSTracker,
     VideoSource,
     center_crop_and_resize,
@@ -33,7 +40,7 @@ from utils import (
 
 
 # ---------------------------------------------------------------------------
-# Visualization helpers
+# Visualization
 # ---------------------------------------------------------------------------
 
 def overlay_instances(
@@ -44,7 +51,7 @@ def overlay_instances(
     score_thresh: float = 0.4,
     max_per_prompt: int = 6,
 ):
-    """Draw instance masks, boxes, and labels onto *frame_bgr*."""
+    """Draw instance masks, bounding boxes, and labels onto *frame_bgr* in-place."""
     out = frame_bgr.copy()
     h, w = out.shape[:2]
 
@@ -91,7 +98,7 @@ def overlay_instances(
 
 
 # ---------------------------------------------------------------------------
-# Main loop
+# CLI + main loop
 # ---------------------------------------------------------------------------
 
 def parse_args():
@@ -118,7 +125,8 @@ def run_demo(args):
         cam_index, cam_backend = choose_camera()
         args.source = str(cam_index)
 
-    print(f"[info] device={args.device} resolution={args.resolution} prompts={args.prompts}")
+    device = auto_device(args.device)
+    print(f"[info] device={device} resolution={args.resolution} prompts={args.prompts}")
 
     pipeline = SAM3Stream(
         prompts=args.prompts,
@@ -126,7 +134,7 @@ def run_demo(args):
         det_thresh=args.det_thresh,
         new_det_thresh=args.new_det_thresh,
         session_ttl=args.session_ttl,
-        device=args.device,
+        device=device,
     )
 
     prompt_colors = make_prompt_colors(args.prompts)
