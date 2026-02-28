@@ -79,8 +79,8 @@ class ObjectDetector:
         resolution: int = 336,
         det_thresh: float = 0.5,
         new_det_thresh: float = 0.85,
-        max_tracking_per_object: int = 8,
-        session_ttl: int = 3000,
+        max_tracking_per_object: int = 4,
+        session_ttl: int = 400,
         device: str | torch.device = "auto",
         dtype: torch.dtype | None = None,
     ):
@@ -143,12 +143,11 @@ class ObjectDetector:
         Detections
             ``.boxes`` shaped (N, M, 4), ``.scores`` shaped (N, M).
         """
-        inputs = self._processor(
-            images=frame_rgb, device=self._device, return_tensors="pt",
-        )
+        inputs = self._processor(images=frame_rgb, return_tensors="pt")
+        frame = inputs.pixel_values[0].to(self._device, self._dtype)
         outputs = self._model(
             inference_session=self._session,
-            frame=inputs.pixel_values[0],
+            frame=frame,
             reverse=False,
         )
 
