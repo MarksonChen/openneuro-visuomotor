@@ -13,7 +13,7 @@ Notes:
 
 
 Run:
-uv run da3_demo.py --source 0 --process_res 504
+uv run da3_demo.py --source 0 --process_res 504 --plot_3d
 uv run da3_demo.py --source 0 --plot_3d --model depth-anything/DA3NESTED-GIANT-LARGE --process_res 504
 
 # nested model (metric depth out of the box, heavier)

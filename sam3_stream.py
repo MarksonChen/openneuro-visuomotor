@@ -324,6 +324,7 @@ class SAM3Stream:
             self._session.remove_object(oid, strict=False)
             masks.pop(oid, None)
             scores.pop(oid, None)
+            print(f"popped {oid}")
 
     def _build_result(self, processed: dict, restarted: bool) -> SAM3Result:
         """Convert the raw postprocessed dict into a numpy SAM3Result."""
