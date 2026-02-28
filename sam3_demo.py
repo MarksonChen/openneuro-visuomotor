@@ -16,16 +16,21 @@ uv init --python 3.12
 uv add "transformers[torch]" opencv-python pillow numpy av
 uvx hf auth login
 uv sync
-uv run python sam3_demo.py --source 0 --resolution 336   # Webcam (fastest, ~9x vs default)
+uv run python sam3_demo.py --source 3 --resolution 336   # Webcam (fastest, ~9x vs default)
+uv run python sam3_demo.py --resolution 336
 uv run python sam3_demo.py --source 0 --resolution 560   # Webcam (balanced)
 uv run python sam3_demo.py --source tcp://127.0.0.1:8090 --use_pyav --resolution 336  # ffmpeg TCP
 """
 
+from __future__ import annotations
+
 import argparse
 import time
+
 import numpy as np
 import cv2
 import torch
+from cv2_enumerate_cameras import enumerate_cameras
 from PIL import Image
 from transformers import Sam3VideoConfig, Sam3VideoModel, Sam3VideoProcessor
 
@@ -48,10 +53,31 @@ def get_dtype(device: torch.device) -> torch.dtype:
     return torch.float32
 
 
-def open_cv_source(source: str):
-    # If source is digit -> webcam index, else treat as URL/path
+def choose_camera() -> tuple[int, int]:
+    """List available cameras, prompt for selection, return (index, backend)."""
+    cameras = enumerate_cameras()
+    if not cameras:
+        raise RuntimeError("No cameras found.")
+    print("\nAvailable cameras:\n")
+    for i, cam in enumerate(cameras):
+        print(f"  [{i}] {cam.name}")
+    print()
+    while True:
+        try:
+            choice = int(input(f"Select camera [0-{len(cameras) - 1}]: "))
+            if 0 <= choice < len(cameras):
+                cam = cameras[choice]
+                print(f"  -> {cam.name}\n")
+                return cam.index, cam.backend
+        except (ValueError, EOFError):
+            pass
+        print(f"  Enter a number between 0 and {len(cameras) - 1}.")
+
+
+def open_cv_source(source: str, backend: int | None = None):
     if source.isdigit():
-        cap = cv2.VideoCapture(int(source))
+        idx = int(source)
+        cap = cv2.VideoCapture(idx, backend) if backend is not None else cv2.VideoCapture(idx)
     else:
         cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -198,7 +224,7 @@ def overlay_instances(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", default="0", help="Webcam index (e.g. 0) OR URL (e.g. tcp://127.0.0.1:8090).")
+    ap.add_argument("--source", default=None, help="Webcam index (e.g. 0) OR URL (e.g. tcp://127.0.0.1:8090). If omitted, lists available cameras and prompts for selection.")
     ap.add_argument("--use_pyav", action="store_true", help="Use PyAV for URL sources (recommended for tcp mpegts).")
     ap.add_argument("--pyav_format", default="mpegts", help="PyAV format hint for URL sources (default: mpegts).")
     ap.add_argument("--resolution", type=int, default=336, help="Model input resolution (must be divisible by 14). 336=fastest, 560=balanced, 1008=default.")
@@ -209,6 +235,7 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.45)
     ap.add_argument("--score_thresh", type=float, default=0.4)
     ap.add_argument("--max_per_prompt", type=int, default=6)
+    ap.add_argument("--no_overlay", action="store_true", help="Skip overlay rendering (masks/boxes/labels).")
     ap.add_argument("--no_display", action="store_true", help="Disable cv2.imshow (headless).")
     ap.add_argument("--out", default="", help="Optional output video file path (e.g., out.mp4).")
     args = ap.parse_args()
@@ -218,6 +245,24 @@ def main():
     target_res = args.resolution
     assert target_res % 14 == 0, f"--resolution must be divisible by 14 (patch_size), got {target_res}"
     print(f"[info] device={device} dtype={dtype} resolution={target_res} prompts={args.prompts}")
+
+    # Select camera / open input source BEFORE loading the model
+    cam_backend = None
+    if args.source is None:
+        cam_index, cam_backend = choose_camera()
+        args.source = str(cam_index)
+
+    cap = None
+    if args.use_pyav and not args.source.isdigit():
+        frame_iter = frames_from_pyav(args.source, format_hint=args.pyav_format)
+    else:
+        cap = open_cv_source(args.source, backend=cam_backend)
+        if cap is None:
+            raise RuntimeError(
+                f"Could not open '{args.source}' via OpenCV. "
+                f"Try --use_pyav and `pip install av` (especially for tcp:// streams)."
+            )
+        frame_iter = frames_from_cv2(cap)
 
     # Load SAM3 Video with overridden image_size for speed
     config = Sam3VideoConfig.from_pretrained("facebook/sam3")
@@ -232,6 +277,7 @@ def main():
     # Streaming session + prompts
     inference_session = processor.init_video_session(
         inference_device=device,
+        inference_state_device=device,
         processing_device="cpu",
         video_storage_device="cpu",
         dtype=dtype,
@@ -239,19 +285,6 @@ def main():
     inference_session = processor.add_text_prompt(inference_session=inference_session, text=args.prompts)
 
     prompt_colors = make_prompt_colors(args.prompts)
-
-    # Input source
-    cap = None
-    if args.use_pyav and not args.source.isdigit():
-        frame_iter = frames_from_pyav(args.source, format_hint=args.pyav_format)
-    else:
-        cap = open_cv_source(args.source)
-        if cap is None:
-            raise RuntimeError(
-                f"Could not open '{args.source}' via OpenCV. "
-                f"Try --use_pyav and `pip install av` (especially for tcp:// streams)."
-            )
-        frame_iter = frames_from_cv2(cap)
 
     writer = None
     fps_ema = None
@@ -267,12 +300,11 @@ def main():
 
             # Convert to PIL RGB for processor
             frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            frame_pil = Image.fromarray(frame_rgb)
 
             t0 = time.time()
 
-            inputs = processor(images=frame_pil, device=device, return_tensors="pt")
-            print(f"[debug] pixel_values shape={inputs.pixel_values.shape} dtype={inputs.pixel_values.dtype} original_sizes={inputs.original_sizes}")
+            inputs = processor(images=frame_rgb, device=device, return_tensors="pt")
+            # print(f"[debug] pixel_values shape={inputs.pixel_values.shape} dtype={inputs.pixel_values.dtype} original_sizes={inputs.original_sizes}")
 
             with torch.inference_mode():
                 model_outputs = model(
@@ -301,36 +333,41 @@ def main():
                 model_outputs,
                 original_sizes=inputs.original_sizes,  # required for streaming inference
             )
-            print(f"[debug] postprocess: {len(processed['object_ids'])} objects | scores={processed['scores']}")
+            # print(f"[debug] postprocess: {len(processed['object_ids'])} objects | scores={processed['scores']}")
 
-            # Overlay on the cropped model-input frame
-            vis_crop = overlay_instances(
-                frame_bgr,
-                processed,
-                prompt_colors=prompt_colors,
-                alpha=args.alpha,
-                score_thresh=args.score_thresh,
-                max_per_prompt=args.max_per_prompt,
-            )
-
-            # Place cropped overlay back into the original frame
-            dh, dw = display_bgr.shape[:2]
-            side = min(dh, dw)
-            y0 = (dh - side) // 2
-            x0 = (dw - side) // 2
-            vis = display_bgr.copy()
-            vis[y0 : y0 + side, x0 : x0 + side] = cv2.resize(
-                vis_crop, (side, side), interpolation=cv2.INTER_LINEAR
-            )
-
-            # FPS display
+            # FPS calculation
             dt = time.time() - t0
             inst_fps = (1.0 / dt) if dt > 0 else 0.0
             fps_ema = inst_fps if fps_ema is None else (0.9 * fps_ema + 0.1 * inst_fps)
-            cv2.putText(
-                vis, f"FPS: {fps_ema:.1f}", (10, 24),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA
-            )
+            print(f"\rFPS: {fps_ema:.1f}", end="", flush=True)
+
+            if args.no_overlay:
+                vis = display_bgr
+            else:
+                # Overlay on the cropped model-input frame
+                vis_crop = overlay_instances(
+                    frame_bgr,
+                    processed,
+                    prompt_colors=prompt_colors,
+                    alpha=args.alpha,
+                    score_thresh=args.score_thresh,
+                    max_per_prompt=args.max_per_prompt,
+                )
+
+                # Place cropped overlay back into the original frame
+                dh, dw = display_bgr.shape[:2]
+                side = min(dh, dw)
+                y0 = (dh - side) // 2
+                x0 = (dw - side) // 2
+                vis = display_bgr.copy()
+                vis[y0 : y0 + side, x0 : x0 + side] = cv2.resize(
+                    vis_crop, (side, side), interpolation=cv2.INTER_LINEAR
+                )
+
+                cv2.putText(
+                    vis, f"FPS: {fps_ema:.1f}", (10, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA
+                )
 
             # Optional file output
             if args.out:
@@ -347,6 +384,7 @@ def main():
                     break
 
     finally:
+        print()  # newline after \r FPS output
         if cap is not None:
             cap.release()
         if writer is not None:
