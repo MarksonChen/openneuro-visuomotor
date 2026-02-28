@@ -26,7 +26,7 @@ import numpy as np
 import torch
 from transformers import Sam3VideoConfig, Sam3VideoModel, Sam3VideoProcessor
 
-from utils import auto_device as _auto_device, auto_dtype as _auto_dtype
+from utils import auto_device as _auto_device, auto_dtype as _auto_dtype, center_crop_and_resize
 
 MODEL_ID = "facebook/sam3"
 
@@ -89,6 +89,7 @@ class ObjectDetector:
 
         self._device = _auto_device() if str(device) == "auto" else torch.device(device)
         self._dtype = dtype or _auto_dtype(self._device)
+        self._resolution = resolution
         self._session_ttl = session_ttl
         self._prompts = list(prompts)
         self._max_per = max_tracking_per_object
@@ -130,21 +131,26 @@ class ObjectDetector:
         self._init_session()
 
     @torch.inference_mode()
-    def __call__(self, frame_rgb: np.ndarray) -> Detections:
+    def __call__(self, frame_rgb: np.ndarray) -> tuple[Detections, np.ndarray]:
         """Detect objects in one RGB frame.
 
         Parameters
         ----------
         frame_rgb:
-            (H, W, 3) uint8 RGB image.
+            (H, W, 3) uint8 RGB image (any size).
 
         Returns
         -------
-        Detections
-            ``.boxes`` shaped (N, M, 4), ``.scores`` shaped (N, M).
+        tuple[Detections, np.ndarray]
+            Detections with ``.boxes`` shaped (N, M, 4) and ``.scores``
+            shaped (N, M), plus the center-cropped/resized RGB frame.
         """
+        frame_rgb = center_crop_and_resize(frame_rgb, self._resolution)
         inputs = self._processor(images=frame_rgb, return_tensors="pt")
         frame = inputs.pixel_values[0].to(self._device, self._dtype)
+        inputs = self._processor(
+            images=frame_rgb, device=self._device, return_tensors="pt",
+        )
         outputs = self._model(
             inference_session=self._session,
             frame=frame,
@@ -164,7 +170,7 @@ class ObjectDetector:
         if self._session_age >= self._session_ttl:
             self._init_session()
 
-        return result
+        return result, frame_rgb
 
     # ------------------------------------------------------------------
     # Internals

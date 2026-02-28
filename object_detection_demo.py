@@ -18,7 +18,6 @@ from object_detection import ObjectDetector
 from utils import (
     FPSTracker,
     VideoSource,
-    center_crop_and_resize,
     choose_camera,
     make_prompt_colors,
 )
@@ -80,14 +79,14 @@ def main():
 
     with VideoSource(args.source, backend=cam_backend) as video:
         for frame_bgr in video:
-            frame_crop = center_crop_and_resize(frame_bgr, args.resolution)
-            frame_rgb = cv2.cvtColor(frame_crop, cv2.COLOR_BGR2RGB)
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
             fps.tick()
-            dets = detector(frame_rgb)
+            dets, frame_crop_rgb = detector(frame_rgb)
             fps.tock()
 
-            vis = draw_detections(frame_crop, detector, dets, prompt_colors,
+            frame_crop_bgr = cv2.cvtColor(frame_crop_rgb, cv2.COLOR_RGB2BGR)
+            vis = draw_detections(frame_crop_bgr, detector, dets, prompt_colors,
                                   score_thresh=args.score_thresh)
             cv2.putText(vis, f"FPS: {fps.fps:.1f}", (10, 24),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
