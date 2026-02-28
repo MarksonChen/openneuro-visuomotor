@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Live DA3METRIC-LARGE webcam demo:
+Live DA3 webcam demo — supports DA3METRIC-LARGE and DA3NESTED-GIANT-LARGE.
+
 - Capture webcam frames (OpenCV)
-- Run DA3METRIC-LARGE to get focal-normalized depth (net_output)
-- Convert to metric depth (meters): metric_depth = focal_px * net_output / 300
+- DA3METRIC-LARGE:  focal-normalized depth → metric via  focal_px * output / 300
+- DA3NESTED-GIANT-LARGE: outputs metric depth directly (is_metric=1)
 - Colorize + overlay on RGB feed for visualization
 
 Notes:
@@ -13,6 +14,8 @@ Notes:
 
 Run:
 uv run da3_demo.py --source 0 --process_res 504
+# nested model (metric depth out of the box, heavier)
+uv run da3_demo.py --source 0 --model depth-anything/DA3NESTED-GIANT-LARGE
 # faster (lower res)
 uv run da3_demo.py --source 0 --process_res 336
 # save output
@@ -291,16 +294,19 @@ def run_demo(args):
                         process_res_method=args.process_res_method,
                     )
 
-                # pred.depth is [N,H,W] float32 (net_output for DA3METRIC-LARGE)
-                net_output = pred.depth[0].astype(np.float32)
-                Hproc, Wproc = net_output.shape[:2]
+                raw_depth = pred.depth[0].astype(np.float32)
+                Hproc, Wproc = raw_depth.shape[:2]
 
-                # Compute focal(px) for the *processed resolution* (since net_output is at Hproc x Wproc)
+                # Compute K at processed resolution (needed for deprojection & focal conversion)
                 K = K_from_resolution(Wproc, Hproc, hfov_deg=args.hfov, vfov_deg=args.vfov)
                 focal_px = float(0.5 * (K[0, 0] + K[1, 1]))
 
-                # Convert to meters: metric_depth = focal * net_output / 300
-                depth_m = (focal_px * net_output) / 300.0
+                if pred.is_metric:
+                    # Nested model outputs metric depth directly
+                    depth_m = raw_depth
+                else:
+                    # da3metric-large outputs focal-normalized depth
+                    depth_m = (focal_px * raw_depth) / 300.0
 
                 # Deproject to world-frame 3D and feed the plotter
                 if plotter is not None:
@@ -326,7 +332,10 @@ def run_demo(args):
 
                 cv2.putText(vis, f"FPS: {fps.fps:.1f}", (10, 24),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-                cv2.putText(vis, f"Depth(m): [{dmin:.2f}, {dmax:.2f}]  focal_px(proc): {focal_px:.1f}",
+                depth_info = f"Depth(m): [{dmin:.2f}, {dmax:.2f}]"
+                if not pred.is_metric:
+                    depth_info += f"  focal_px(proc): {focal_px:.1f}"
+                cv2.putText(vis, depth_info,
                             (10, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
 
                 # Optional output video
@@ -338,7 +347,8 @@ def run_demo(args):
                     writer.write(vis)
 
                 if not args.no_display:
-                    cv2.imshow("DA3METRIC-LARGE depth overlay (press q to quit)", vis)
+                    model_short = args.model.rsplit("/", 1)[-1]
+                    cv2.imshow(f"{model_short} depth overlay (press q to quit)", vis)
                     if (cv2.waitKey(1) & 0xFF) == ord("q"):
                         break
 
