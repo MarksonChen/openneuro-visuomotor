@@ -32,9 +32,12 @@ import numpy as np
 import cv2
 import torch
 from cv2_enumerate_cameras import enumerate_cameras
-from PIL import Image
 from transformers import Sam3VideoConfig, Sam3VideoModel, Sam3VideoProcessor
 
+
+# ---------------------------------------------------------------------------
+# Device / dtype helpers
+# ---------------------------------------------------------------------------
 
 def get_device(device_str: str) -> torch.device:
     if device_str == "auto":
@@ -53,6 +56,39 @@ def get_dtype(device: torch.device) -> torch.dtype:
         return torch.float32  # float16 causes NaN in tracker mask decoder on MPS
     return torch.float32
 
+
+# ---------------------------------------------------------------------------
+# FPS tracker
+# ---------------------------------------------------------------------------
+
+class FPSTracker:
+    """Exponential moving average FPS counter."""
+
+    def __init__(self, smoothing: float = 0.9):
+        self._smoothing = smoothing
+        self._t0: float | None = None
+        self._fps: float | None = None
+
+    def tick(self):
+        self._t0 = time.time()
+
+    def tock(self) -> float:
+        dt = time.time() - self._t0
+        inst = (1.0 / dt) if dt > 0 else 0.0
+        self._fps = inst if self._fps is None else (self._smoothing * self._fps + (1 - self._smoothing) * inst)
+        return self._fps
+
+    @property
+    def fps(self) -> float:
+        return self._fps or 0.0
+
+    def __str__(self) -> str:
+        return f"{self.fps:.1f}"
+
+
+# ---------------------------------------------------------------------------
+# Video source
+# ---------------------------------------------------------------------------
 
 def choose_camera() -> tuple[int, int]:
     """List available cameras, prompt for selection, return (index, backend)."""
@@ -75,38 +111,144 @@ def choose_camera() -> tuple[int, int]:
         print(f"  Enter a number between 0 and {len(cameras) - 1}.")
 
 
-def open_cv_source(source: str, backend: int | None = None):
-    if source.isdigit():
-        idx = int(source)
-        cap = cv2.VideoCapture(idx, backend) if backend is not None else cv2.VideoCapture(idx)
-    else:
-        cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        return None
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    cap.set(cv2.CAP_PROP_FPS, 24)
-    return cap
+class VideoSource:
+    """Context manager that yields BGR frames from a webcam or URL."""
+
+    def __init__(self, source: str, *, use_pyav: bool = False, pyav_format: str = "mpegts", backend: int | None = None):
+        self._source = source
+        self._use_pyav = use_pyav
+        self._pyav_format = pyav_format
+        self._backend = backend
+        self._cap = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        if self._cap is not None:
+            self._cap.release()
+
+    def __iter__(self):
+        if self._use_pyav and not self._source.isdigit():
+            yield from self._frames_pyav()
+        else:
+            yield from self._frames_cv2()
+
+    def _frames_cv2(self):
+        src = self._source
+        if src.isdigit():
+            idx = int(src)
+            self._cap = cv2.VideoCapture(idx, self._backend) if self._backend is not None else cv2.VideoCapture(idx)
+        else:
+            self._cap = cv2.VideoCapture(src)
+        if not self._cap.isOpened():
+            raise RuntimeError(
+                f"Could not open '{src}' via OpenCV. "
+                f"Try --use_pyav and `pip install av` (especially for tcp:// streams)."
+            )
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self._cap.set(cv2.CAP_PROP_FPS, 24)
+        while True:
+            ok, frame = self._cap.read()
+            if not ok:
+                continue
+            yield frame
+
+    def _frames_pyav(self):
+        import av
+        container = av.open(self._source, format=self._pyav_format)
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        for packet in container.demux(stream):
+            for frame in packet.decode():
+                yield frame.to_ndarray(format="bgr24")
 
 
-def frames_from_cv2(cap):
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            yield None
-            continue
-        yield frame
+# ---------------------------------------------------------------------------
+# SAM3 pipeline
+# ---------------------------------------------------------------------------
+
+MODEL_ID = "facebook/sam3"
 
 
-def frames_from_pyav(url: str, format_hint: str = "mpegts"):
-    import av  # pip install av
-    container = av.open(url, format=format_hint)
-    stream = container.streams.video[0]
-    stream.thread_type = "AUTO"
-    for packet in container.demux(stream):
-        for frame in packet.decode():
-            yield frame.to_ndarray(format="bgr24")
+class SAM3Pipeline:
+    """Wraps SAM3 model + processor + streaming inference session."""
 
+    def __init__(
+        self,
+        resolution: int = 336,
+        det_thresh: float = 0.5,
+        new_det_thresh: float = 0.85,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ):
+        self.device = device or get_device("auto")
+        self.dtype = dtype or get_dtype(self.device)
+        self.resolution = resolution
+
+        config = Sam3VideoConfig.from_pretrained(MODEL_ID)
+        config.image_size = resolution
+        config.score_threshold_detection = det_thresh
+        config.new_det_thresh = new_det_thresh
+        config.max_num_objects = 16
+
+        self.model = Sam3VideoModel.from_pretrained(MODEL_ID, config=config).to(self.device, self.dtype)
+        self.model.eval()
+
+        self.processor = Sam3VideoProcessor.from_pretrained(MODEL_ID, target_size=resolution)
+        self.processor.image_processor.size = {"height": resolution, "width": resolution}
+
+        self.session = self.processor.init_video_session(
+            inference_device=self.device,
+            inference_state_device=self.device,
+            processing_device="cpu",
+            video_storage_device="cpu",
+            dtype=self.dtype,
+        )
+
+    def add_prompts(self, prompts: list[str]):
+        self.session = self.processor.add_text_prompt(inference_session=self.session, text=prompts)
+
+    def process_frame(self, frame_bgr) -> dict:
+        """Run one frame through the pipeline: preprocess -> infer -> purge dead tracklets -> postprocess."""
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        inputs = self.processor(images=frame_rgb, device=self.device, return_tensors="pt")
+
+        with torch.inference_mode():
+            outputs = self.model(
+                inference_session=self.session,
+                frame=inputs.pixel_values[0],
+                reverse=False,
+            )
+
+        self._purge_dead_tracklets(outputs)
+
+        return self.processor.postprocess_outputs(
+            self.session,
+            outputs,
+            original_sizes=inputs.original_sizes,
+        )
+
+    def _purge_dead_tracklets(self, outputs: dict):
+        """Remove objects with NaN or all-negative masks (dead tracklets).
+
+        In streaming mode the upstream hotstart cleanup is disabled,
+        so these would accumulate forever and cause new duplicates.
+        """
+        masks = outputs["obj_id_to_mask"]
+        scores = outputs["obj_id_to_score"]
+        dead_ids = [oid for oid, m in masks.items() if m.isnan().any() or (m <= 0).all()]
+        for oid in dead_ids:
+            self.session.remove_object(oid, strict=False)
+            masks.pop(oid, None)
+            scores.pop(oid, None)
+            print(f"popped {oid}")
+
+
+# ---------------------------------------------------------------------------
+# Visualization helpers
+# ---------------------------------------------------------------------------
 
 def center_crop_and_resize(frame_bgr, target_res: int):
     """Center-crop to the largest square, then resize to target_res x target_res."""
@@ -121,7 +263,6 @@ def center_crop_and_resize(frame_bgr, target_res: int):
 
 
 def make_prompt_colors(prompts):
-    # BGR palette
     palette = [
         (0, 255, 0),    # green
         (255, 0, 0),    # blue
@@ -141,13 +282,10 @@ def overlay_instances(
     score_thresh: float = 0.4,
     max_per_prompt: int = 6,
 ):
-    """
-    processed (per HF docs):
-      object_ids: (N,)
-      scores: (N,)
-      boxes: (N,4) XYXY
-      masks: (N,H,W) binary at original frame resolution
-      prompt_to_obj_ids: dict[str, list[int]]
+    """Draw instance masks, boxes, and labels onto `frame_bgr`.
+
+    processed keys (per HF docs):
+      object_ids, scores, boxes (XYXY), masks (N,H,W binary), prompt_to_obj_ids
     """
     out = frame_bgr.copy()
     h, w = out.shape[:2]
@@ -167,7 +305,7 @@ def overlay_instances(
         boxes = boxes.detach().cpu().numpy()
     if torch.is_tensor(masks):
         masks = masks.detach().cpu().numpy()
-    
+
     # Build obj_id -> prompt
     obj_id_to_prompt = {}
     for prompt, ids in prompt_to_obj_ids.items():
@@ -176,25 +314,21 @@ def overlay_instances(
         for oid in ids:
             obj_id_to_prompt.setdefault(int(oid), str(prompt))
 
-    # Limit per prompt by score (optional)
+    # Limit per prompt by score
     keep = np.ones(len(obj_ids), dtype=bool)
     if max_per_prompt is not None and prompt_to_obj_ids:
-        prompt_to_indices = {}
+        prompt_to_indices: dict[str, list[int]] = {}
         for i, oid in enumerate(obj_ids):
             p = obj_id_to_prompt.get(int(oid))
-            if p is None:
-                continue
-            prompt_to_indices.setdefault(p, []).append(i)
-
+            if p is not None:
+                prompt_to_indices.setdefault(p, []).append(i)
         for p, idxs in prompt_to_indices.items():
             idxs_sorted = sorted(idxs, key=lambda i: float(scores[i]), reverse=True)
             for i in idxs_sorted[max_per_prompt:]:
                 keep[i] = False
 
     for i in range(len(obj_ids)):
-        if not keep[i]:
-            continue
-        if float(scores[i]) < score_thresh:
+        if not keep[i] or float(scores[i]) < score_thresh:
             continue
 
         mask = masks[i].astype(bool)
@@ -205,25 +339,39 @@ def overlay_instances(
         prompt = obj_id_to_prompt.get(oid, "object")
         color = prompt_colors.get(prompt, (200, 200, 200))
 
-        # Alpha blend
         out[mask] = (out[mask] * (1.0 - alpha) + np.array(color, dtype=np.float32) * alpha).astype(np.uint8)
 
-        # Box + label
         x1, y1, x2, y2 = boxes[i].astype(int).tolist()
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(w - 1, x2), min(h - 1, y2)
         cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
 
         label = f"{prompt}:{scores[i]:.2f} id={oid}"
-        cv2.putText(
-            out, label, (x1, max(0, y1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA
-        )
+        cv2.putText(out, label, (x1, max(0, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
 
     return out
 
 
-def main():
+def compose_output(display_bgr, crop_bgr, processed, prompt_colors, *, fps: float, alpha: float, score_thresh: float, max_per_prompt: int):
+    """Overlay detections on the cropped frame and paste back into the full display frame."""
+    vis_crop = overlay_instances(crop_bgr, processed, prompt_colors, alpha=alpha, score_thresh=score_thresh, max_per_prompt=max_per_prompt)
+
+    dh, dw = display_bgr.shape[:2]
+    side = min(dh, dw)
+    y0 = (dh - side) // 2
+    x0 = (dw - side) // 2
+    vis = display_bgr.copy()
+    vis[y0 : y0 + side, x0 : x0 + side] = cv2.resize(vis_crop, (side, side), interpolation=cv2.INTER_LINEAR)
+
+    cv2.putText(vis, f"FPS: {fps:.1f}", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+    return vis
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", default=None, help="Webcam index (e.g. 0) OR URL (e.g. tcp://127.0.0.1:8090). If omitted, lists available cameras and prompts for selection.")
     ap.add_argument("--use_pyav", action="store_true", help="Use PyAV for URL sources (recommended for tcp mpegts).")
@@ -239,161 +387,64 @@ def main():
     ap.add_argument("--no_overlay", action="store_true", help="Skip overlay rendering (masks/boxes/labels).")
     ap.add_argument("--no_display", action="store_true", help="Disable cv2.imshow (headless).")
     ap.add_argument("--out", default="", help="Optional output video file path (e.g., out.mp4).")
-    args = ap.parse_args()
+    return ap.parse_args()
 
+
+def run_demo(args):
     device = get_device(args.device)
     dtype = get_dtype(device)
-    target_res = args.resolution
-    assert target_res % 14 == 0, f"--resolution must be divisible by 14 (patch_size), got {target_res}"
-    print(f"[info] device={device} dtype={dtype} resolution={target_res} prompts={args.prompts}")
+    assert args.resolution % 14 == 0, f"--resolution must be divisible by 14 (patch_size), got {args.resolution}"
 
-    # Select camera / open input source BEFORE loading the model
+    # Select camera before loading the (slow) model
     cam_backend = None
     if args.source is None:
         cam_index, cam_backend = choose_camera()
         args.source = str(cam_index)
 
-    cap = None
-    if args.use_pyav and not args.source.isdigit():
-        frame_iter = frames_from_pyav(args.source, format_hint=args.pyav_format)
-    else:
-        cap = open_cv_source(args.source, backend=cam_backend)
-        if cap is None:
-            raise RuntimeError(
-                f"Could not open '{args.source}' via OpenCV. "
-                f"Try --use_pyav and `pip install av` (especially for tcp:// streams)."
-            )
-        frame_iter = frames_from_cv2(cap)
+    print(f"[info] device={device} dtype={dtype} resolution={args.resolution} prompts={args.prompts}")
 
-    # Load SAM3 Video with overridden image_size for speed
-    config = Sam3VideoConfig.from_pretrained("facebook/sam3")
-    config.image_size = target_res  # propagates to detector + tracker configs
-    config.score_threshold_detection = args.det_thresh
-    config.new_det_thresh = args.new_det_thresh
-    config.det_nms_thresh = 0.10
-    config.max_num_objects = 64
-    model = Sam3VideoModel.from_pretrained("facebook/sam3", config=config).to(device, dtype=dtype)
-    model.eval()
-    processor = Sam3VideoProcessor.from_pretrained("facebook/sam3", target_size=target_res)
-    processor.image_processor.size = {"height": target_res, "width": target_res}
-
-    # Streaming session + prompts
-    inference_session = processor.init_video_session(
-        inference_device=device,
-        inference_state_device=device,
-        processing_device="cpu",
-        video_storage_device="cpu",
-        dtype=dtype,
-    )
-    inference_session = processor.add_text_prompt(inference_session=inference_session, text=args.prompts)
+    pipeline = SAM3Pipeline(resolution=args.resolution, det_thresh=args.det_thresh, new_det_thresh=args.new_det_thresh, device=device, dtype=dtype)
+    pipeline.add_prompts(args.prompts)
 
     prompt_colors = make_prompt_colors(args.prompts)
-
+    fps = FPSTracker()
     writer = None
-    fps_ema = None
 
     try:
-        for frame_bgr in frame_iter:
-            if frame_bgr is None:
-                continue
+        with VideoSource(args.source, use_pyav=args.use_pyav, pyav_format=args.pyav_format, backend=cam_backend) as video:
+            for frame_bgr in video:
+                display_bgr = frame_bgr
+                frame_crop = center_crop_and_resize(frame_bgr, args.resolution)
 
-            # Keep original frame for display, center-crop+resize for model
-            display_bgr = frame_bgr
-            frame_bgr = center_crop_and_resize(frame_bgr, target_res)
+                fps.tick()
+                processed = pipeline.process_frame(frame_crop)
+                fps.tock()
+                print(f"\rFPS: {fps}", end="", flush=True)
 
-            # Convert to PIL RGB for processor
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                if args.no_overlay:
+                    vis = display_bgr
+                else:
+                    vis = compose_output(display_bgr, frame_crop, processed, prompt_colors, fps=fps.fps, alpha=args.alpha, score_thresh=args.score_thresh, max_per_prompt=args.max_per_prompt)
 
-            t0 = time.time()
+                if args.out:
+                    if writer is None:
+                        h, w = vis.shape[:2]
+                        writer = cv2.VideoWriter(args.out, cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (w, h))
+                    writer.write(vis)
 
-            inputs = processor(images=frame_rgb, device=device, return_tensors="pt")
-            # print(f"[debug] pixel_values shape={inputs.pixel_values.shape} dtype={inputs.pixel_values.dtype} original_sizes={inputs.original_sizes}")
-
-            with torch.inference_mode():
-                model_outputs = model(
-                    inference_session=inference_session,
-                    frame=inputs.pixel_values[0],  # streaming mode
-                    reverse=False,
-                )
-
-            raw_masks = model_outputs["obj_id_to_mask"]
-            raw_scores = model_outputs["obj_id_to_score"]
-
-            # Purge objects with NaN or all-negative masks (dead tracklets).
-            # In streaming mode the upstream hotstart cleanup is disabled,
-            # so these would accumulate forever and cause new duplicates.
-            dead_ids = [
-                oid for oid, m in raw_masks.items()
-                if m.isnan().any() or (m <= 0).all()
-            ]
-            for oid in dead_ids:
-                inference_session.remove_object(oid, strict=False)
-                raw_masks.pop(oid, None)
-                raw_scores.pop(oid, None)
-                # print(f"popped {oid}")
-
-            processed = processor.postprocess_outputs(
-                inference_session,
-                model_outputs,
-                original_sizes=inputs.original_sizes,  # required for streaming inference
-            )
-            # print(f"[debug] postprocess: {len(processed['object_ids'])} objects | scores={processed['scores']}")
-
-            # FPS calculation
-            dt = time.time() - t0
-            inst_fps = (1.0 / dt) if dt > 0 else 0.0
-            fps_ema = inst_fps if fps_ema is None else (0.9 * fps_ema + 0.1 * inst_fps)
-            print(f"\rFPS: {fps_ema:.1f}", end="", flush=True)
-
-            if args.no_overlay:
-                vis = display_bgr
-            else:
-                # Overlay on the cropped model-input frame
-                vis_crop = overlay_instances(
-                    frame_bgr,
-                    processed,
-                    prompt_colors=prompt_colors,
-                    alpha=args.alpha,
-                    score_thresh=args.score_thresh,
-                    max_per_prompt=args.max_per_prompt,
-                )
-
-                # Place cropped overlay back into the original frame
-                dh, dw = display_bgr.shape[:2]
-                side = min(dh, dw)
-                y0 = (dh - side) // 2
-                x0 = (dw - side) // 2
-                vis = display_bgr.copy()
-                vis[y0 : y0 + side, x0 : x0 + side] = cv2.resize(
-                    vis_crop, (side, side), interpolation=cv2.INTER_LINEAR
-                )
-
-                cv2.putText(
-                    vis, f"FPS: {fps_ema:.1f}", (10, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA
-                )
-
-            # Optional file output
-            if args.out:
-                if writer is None:
-                    h, w = vis.shape[:2]
-                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                    writer = cv2.VideoWriter(args.out, fourcc, 24.0, (w, h))
-                writer.write(vis)
-
-            # Display
-            if not args.no_display:
-                cv2.imshow("SAM3 PCS (hand/head/eye)", vis)
-                if (cv2.waitKey(1) & 0xFF) == ord("q"):
-                    break
-
+                if not args.no_display:
+                    cv2.imshow("SAM3 PCS (hand/head/eye)", vis)
+                    if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                        break
     finally:
-        print()  # newline after \r FPS output
-        if cap is not None:
-            cap.release()
+        print()
         if writer is not None:
             writer.release()
         cv2.destroyAllWindows()
+
+
+def main():
+    run_demo(parse_args())
 
 
 if __name__ == "__main__":
