@@ -34,26 +34,9 @@ import numpy as np
 import torch
 from transformers import Sam3VideoConfig, Sam3VideoModel, Sam3VideoProcessor
 
+from demo_utils import auto_device as _auto_device, auto_dtype as _auto_dtype
+
 MODEL_ID = "facebook/sam3"
-
-
-# ---------------------------------------------------------------------------
-# Device / dtype helpers
-# ---------------------------------------------------------------------------
-
-def _auto_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
-
-
-def _auto_dtype(device: torch.device) -> torch.dtype:
-    if device.type == "cuda":
-        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    # float16 causes NaN on MPS; float32 is the only safe choice for MPS/CPU.
-    return torch.float32
 
 
 # ---------------------------------------------------------------------------
