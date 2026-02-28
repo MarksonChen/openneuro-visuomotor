@@ -16,8 +16,9 @@ uv init --python 3.12
 uv add "transformers[torch]" opencv-python pillow numpy av
 uvx hf auth login
 uv sync
-uv run python sam3_demo.py --source 3 --resolution 336   # Webcam (fastest, ~9x vs default)
-uv run python sam3_demo.py --resolution 336
+uv run python sam3_demo.py --source 0 --resolution 336   # Webcam (fastest, ~9x vs default)
+uv run python sam3_demo.py --source 0 --resolution 336 --no_overlay --no_display
+uv run python sam3_demo.py --source 0 --resolution 336
 uv run python sam3_demo.py --source 0 --resolution 560   # Webcam (balanced)
 uv run python sam3_demo.py --source tcp://127.0.0.1:8090 --use_pyav --resolution 336  # ffmpeg TCP
 """
@@ -229,7 +230,7 @@ def main():
     ap.add_argument("--pyav_format", default="mpegts", help="PyAV format hint for URL sources (default: mpegts).")
     ap.add_argument("--resolution", type=int, default=336, help="Model input resolution (must be divisible by 14). 336=fastest, 560=balanced, 1008=default.")
     ap.add_argument("--det_thresh", type=float, default=0.5, help="Min detection confidence to keep (score_threshold_detection).")
-    ap.add_argument("--new_det_thresh", type=float, default=0.7, help="Min confidence to add a detection as a new tracked object.")
+    ap.add_argument("--new_det_thresh", type=float, default=0.85, help="Min confidence to add a detection as a new tracked object.")
     ap.add_argument("--device", default="auto", help="auto|cuda|cpu|mps")
     ap.add_argument("--prompts", nargs="+", default=["hand", "head", "eye"])
     ap.add_argument("--alpha", type=float, default=0.45)
@@ -269,6 +270,8 @@ def main():
     config.image_size = target_res  # propagates to detector + tracker configs
     config.score_threshold_detection = args.det_thresh
     config.new_det_thresh = args.new_det_thresh
+    config.det_nms_thresh = 0.10
+    config.max_num_objects = 64
     model = Sam3VideoModel.from_pretrained("facebook/sam3", config=config).to(device, dtype=dtype)
     model.eval()
     processor = Sam3VideoProcessor.from_pretrained("facebook/sam3", target_size=target_res)
@@ -327,6 +330,7 @@ def main():
                 inference_session.remove_object(oid, strict=False)
                 raw_masks.pop(oid, None)
                 raw_scores.pop(oid, None)
+                # print(f"popped {oid}")
 
             processed = processor.postprocess_outputs(
                 inference_session,
