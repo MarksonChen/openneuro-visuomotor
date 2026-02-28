@@ -23,7 +23,7 @@ import numpy as np
 import cv2
 
 from sam3_stream import SAM3Result, SAM3Stream
-from demo_utils import (
+from utils import (
     FPSTracker,
     VideoSource,
     center_crop_and_resize,

@@ -34,7 +34,7 @@ import numpy as np
 import torch
 from transformers import Sam3VideoConfig, Sam3VideoModel, Sam3VideoProcessor
 
-from demo_utils import auto_device as _auto_device, auto_dtype as _auto_dtype
+from utils import auto_device as _auto_device, auto_dtype as _auto_dtype
 
 MODEL_ID = "facebook/sam3"
 
