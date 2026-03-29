@@ -12,7 +12,7 @@ dependencies = [
     "onnxruntime>=1.24.1",
     "openai>=2.17.0",
     "opencv-python>=4.13.0.92",
-    "openvr-virtual-driver-client>=0.0.8",
+    "openvr-virtual-driver-client>=0.1.1",
     "pillow>=12.1.1",
     "python-dotenv>=1.2.1",
     "sounddevice>=0.5.5",
@@ -28,6 +28,9 @@ dependencies = [
     "py-cord[voice]",
     "cv2-enumerate-cameras>=1.3.3",
     "depth-anything-3",
+    "fast-foundation-stereo",
+    "triton-windows; sys_platform == 'win32'",
+    "ultralytics>=8.4.24",
 ]
 
 [tool.mypy]
@@ -49,6 +52,7 @@ torch = { index = "pytorch-cu128" }
 torchaudio = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 depth-anything-3 = { git = "https://github.com/MarksonChen/Depth-Anything-3.git" }
+fast-foundation-stereo = { git = "https://github.com/MarksonChen/Fast-FoundationStereo.git" }
 
 [dependency-groups]
 dev = [

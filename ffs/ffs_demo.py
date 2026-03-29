@@ -35,72 +35,194 @@ import numpy as np
 import cv2
 import torch
 
-# FFS needs its directory on sys.path so `from core.*` imports resolve
-# when torch.load deserialises the model checkpoint.
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-FFS_DIR = os.path.join(_SCRIPT_DIR, "libs", "Fast-FoundationStereo")
-sys.path.insert(0, FFS_DIR)
+_PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from core.utils.utils import InputPadder  # noqa: E402
 from Utils import vis_disparity            # noqa: E402
-
 from utils import FPSTracker, auto_device  # noqa: E402
-from da3_demo import (                     # noqa: E402
-    deproject_to_world,
-    resize_depth_and_K,
-    resize_and_crop,
-    WorldPlotter,
-)
-from ovd_client import Client              # noqa: E402
+from ovd_client import Client, Frame        # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Depth / 3-D helpers (copied from da3_demo to keep this file self-contained)
+# ---------------------------------------------------------------------------
+
+def deproject_to_world(depth_m: np.ndarray, K: np.ndarray, c2w: np.ndarray,
+                       stride: int = 16) -> np.ndarray:
+    """Deproject a depth map to world-frame 3D points.
+
+    Returns (M, 3) float32 array of valid world-frame XYZ points.
+    """
+    H, W = depth_m.shape
+    fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+
+    u, v = np.meshgrid(np.arange(0, W, stride), np.arange(0, H, stride))
+    d = depth_m[::stride, ::stride]
+
+    X = (u - cx) * d / fx
+    Y = (v - cy) * d / fy
+    Z = d
+
+    pts = np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
+
+    valid = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0)
+    pts = pts[valid]
+
+    R = c2w[:3, :3]
+    t = c2w[:3, 3]
+    return (pts @ R.T + t).astype(np.float32)
+
+
+def resize_and_crop(
+    img: np.ndarray, width: int, height: int,
+) -> np.ndarray:
+    """Resize (cover) + center-crop an image to (height, width)."""
+    Hsrc, Wsrc = img.shape[:2]
+    scale = max(width / Wsrc, height / Hsrc)
+    Ws = int(round(Wsrc * scale))
+    Hs = int(round(Hsrc * scale))
+    img = cv2.resize(img, (Ws, Hs), interpolation=cv2.INTER_LINEAR)
+    y0 = (Hs - height) // 2
+    x0 = (Ws - width) // 2
+    return img[y0 : y0 + height, x0 : x0 + width]
+
+
+def resize_depth_and_K(
+    depth_m: np.ndarray,
+    K: np.ndarray,
+    width: int,
+    height: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resize + center-crop a depth map to (height, width) and adjust intrinsics K."""
+    Hsrc, Wsrc = depth_m.shape
+
+    scale = max(width / Wsrc, height / Hsrc)
+    Ws = int(round(Wsrc * scale))
+    Hs = int(round(Hsrc * scale))
+    depth_m = cv2.resize(depth_m, (Ws, Hs), interpolation=cv2.INTER_LINEAR)
+
+    y0 = (Hs - height) // 2
+    x0 = (Ws - width) // 2
+    depth_m = depth_m[y0 : y0 + height, x0 : x0 + width]
+
+    K = K.copy()
+    K[0, 0] *= scale          # fx
+    K[1, 1] *= scale          # fy
+    K[0, 2] = K[0, 2] * scale - x0  # cx
+    K[1, 2] = K[1, 2] * scale - y0  # cy
+
+    return depth_m, K
+
+
+class WorldPlotter:
+    """Accumulates world-frame point clouds across frames and shows a 3D scatter plot."""
+
+    def __init__(self, max_frames: int = 10, max_points_per_frame: int = 2000,
+                 update_every: int = 5):
+        import matplotlib.pyplot as plt
+        from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+
+        self._plt = plt
+        self.max_frames = max_frames
+        self.max_pts = max_points_per_frame
+        self.update_every = update_every
+        self.frames: list[tuple[np.ndarray, int]] = []
+        self.frame_count = 0
+
+        plt.ion()
+        self.fig = plt.figure("World-frame point cloud", figsize=(9, 7))
+        self.ax = self.fig.add_subplot(111, projection="3d")
+
+    def add_frame(self, points: np.ndarray) -> None:
+        if len(points) > self.max_pts:
+            idx = np.random.choice(len(points), self.max_pts, replace=False)
+            points = points[idx]
+
+        self.frames.append((points, self.frame_count))
+        self.frame_count += 1
+
+        if len(self.frames) > self.max_frames:
+            self.frames.pop(0)
+
+        if self.frame_count % self.update_every == 0:
+            self._redraw()
+
+    def _redraw(self) -> None:
+        self.ax.cla()
+        cmap = self._plt.cm.plasma
+        n = len(self.frames)
+
+        for i, (pts, _) in enumerate(self.frames):
+            frac = i / max(n - 1, 1)
+            color = cmap(frac)
+            alpha = 0.2 + 0.8 * frac
+            self.ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2],
+                            s=0.5, c=[color], alpha=alpha)
+
+        oldest, newest = self.frames[0][1], self.frames[-1][1]
+        self.ax.set_xlim(-0.8, 0.8)
+        self.ax.set_ylim(-0.8, 0.8)
+        self.ax.set_zlim(1.0, 2.6)
+        self.ax.set_xlabel("X (m)")
+        self.ax.set_ylabel("Y (m)")
+        self.ax.set_zlabel("Z (m)")
+        self.ax.set_title(f"Frames {oldest}–{newest}  ({n} stored)")
+
+        self.fig.canvas.draw_idle()
+        self.fig.canvas.flush_events()
+
+    def close(self) -> None:
+        self._plt.close(self.fig)
 
 
 # ---------------------------------------------------------------------------
 # Frame helpers
 # ---------------------------------------------------------------------------
 
-def frame_to_rgb(frame, scale: float = 1.0) -> np.ndarray:
-    """Convert an ovd_client Frame (RGBA bytes) to an RGB uint8 numpy array."""
-    rgba = np.frombuffer(frame.data, dtype=np.uint8).reshape(
-        frame.height, frame.width, 4
-    )
-    rgb = rgba[:, :, :3]  # RGBA → RGB (drop alpha)
+def _eye_to_rgb(data: bytes, width: int, height: int, scale: float = 1.0) -> np.ndarray:
+    """Convert raw BGRA eye bytes to an RGB uint8 numpy array."""
+    bgra = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4)
+    rgb = bgra[:, :, [2, 1, 0]]  # BGRA → RGB (drop alpha)
     if scale != 1.0:
-        new_w = int(round(frame.width * scale))
-        new_h = int(round(frame.height * scale))
+        new_w = int(round(width * scale))
+        new_h = int(round(height * scale))
         rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
     return rgb
 
 
 class StereoFrameReader:
-    """Daemon thread that reads StereoFrame pairs from ovd_client.
+    """Daemon thread that reads stereo Frame objects from ovd_client.
 
-    Uses client.stereo_stream() which yields synchronized left+right
-    pairs from the same Present() call.  Keeps only the *latest* pair
-    in a single-slot buffer so stale frames are silently discarded.
+    Each Frame contains .left and .right (raw bytes) from the same
+    Present() call.  Keeps only the *latest* pair in a single-slot
+    buffer so stale frames are silently discarded.
     """
 
-    def __init__(self, stereo_iter, scale: float = 1.0):
-        self._iter = stereo_iter
+    def __init__(self, frame_iter, scale: float = 1.0):
+        self._iter = frame_iter
         self._scale = scale
         self._lock = threading.Lock()
-        self._pair: tuple[np.ndarray, np.ndarray, object] | None = None
+        self._pair: tuple[np.ndarray, np.ndarray, Frame] | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     # -- background -----------------------------------------------------------
     def _run(self):
-        for stereo in self._iter:
+        for frame in self._iter:
             if self._stop.is_set():
                 break
-            left_rgb = frame_to_rgb(stereo.left, self._scale)
-            right_rgb = frame_to_rgb(stereo.right, self._scale)
+            left_rgb = _eye_to_rgb(frame.left, frame.width, frame.height, self._scale)
+            right_rgb = _eye_to_rgb(frame.right, frame.width, frame.height, self._scale)
             with self._lock:
-                self._pair = (left_rgb, right_rgb, stereo.left)
+                self._pair = (left_rgb, right_rgb, frame)
 
     # -- public ---------------------------------------------------------------
     def get(self):
-        """Return the latest (left_rgb, right_rgb, left_frame) or None."""
+        """Return the latest (left_rgb, right_rgb, frame) or None."""
         with self._lock:
             pair = self._pair
             self._pair = None
@@ -125,7 +247,7 @@ def parse_args():
 
     # FFS model
     default_model = os.path.join(
-        FFS_DIR, "weights", "23-36-37", "model_best_bp2_serialize.pth",
+        _SCRIPT_DIR, "weights", "23-36-37", "model_best_bp2_serialize.pth",
     )
     ap.add_argument("--model_path", default=default_model)
     ap.add_argument("--valid_iters", type=int, default=4,
@@ -197,8 +319,8 @@ def run_demo(args):
 
     try:
         client.connect()
-        with client.stereo_stream() as stereo_frames:
-            # Camera calibration happens inside stereo_stream(); intrinsics
+        with client.frame_stream() as frames:
+            # Camera calibration happens inside frame_stream(); intrinsics
             # are now valid.
             K_native = client.get_intrinsics().astype(np.float32)
             baseline = client._camera.ipd  # metres
@@ -209,7 +331,7 @@ def run_demo(args):
             print(f"[info] baseline={baseline:.4f}m  fx(scaled)={K[0,0]:.1f}")
             print("[info] First inference may be slow (torch.compile warmup) …")
 
-            reader = StereoFrameReader(stereo_frames, scale=args.scale)
+            reader = StereoFrameReader(frames, scale=args.scale)
 
             while True:
                 pair = reader.get()
@@ -217,7 +339,7 @@ def run_demo(args):
                     time.sleep(0.001)
                     continue
 
-                left_rgb, right_rgb, left_frame = pair
+                left_rgb, right_rgb, frame = pair
                 H, W = left_rgb.shape[:2]
 
                 fps.tick()
@@ -274,7 +396,7 @@ def run_demo(args):
                     )
 
                 if plotter is not None:
-                    w2c = client.get_extrinsics(left_frame)
+                    w2c = client.get_extrinsics(frame, eye=0)
                     c2w = np.linalg.inv(w2c).astype(np.float32)
                     pts = deproject_to_world(
                         depth_plot, K_plot, c2w, stride=args.plot_stride,

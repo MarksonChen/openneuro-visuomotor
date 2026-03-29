@@ -184,15 +184,13 @@ def resize_depth_and_K(
 
 
 
-def _ovd_frame_to_rgb(frame, scale: float = 1.0) -> np.ndarray:
-    """Convert an ovd_client Frame (BGRA bytes) to an RGB uint8 numpy array."""
-    bgra = np.frombuffer(frame.data, dtype=np.uint8).reshape(
-        frame.height, frame.width, 4
-    )
+def _eye_to_rgb(data: bytes, width: int, height: int, scale: float = 1.0) -> np.ndarray:
+    """Convert raw BGRA eye bytes to an RGB uint8 numpy array."""
+    bgra = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4)
     rgb = bgra[:, :, [2, 1, 0]]  # BGRA → RGB (drop alpha)
     if scale != 1.0:
-        new_w = int(round(frame.width * scale))
-        new_h = int(round(frame.height * scale))
+        new_w = int(round(width * scale))
+        new_h = int(round(height * scale))
         rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
     return rgb
 
@@ -217,13 +215,12 @@ class OVDFrameReader:
         for frame in self._iter:
             if self._stop.is_set():
                 break
-            if frame.eye == 0:  # left eye only
-                rgb = _ovd_frame_to_rgb(frame, self._scale)
-                with self._lock:
-                    self._latest = (rgb, frame)
+            rgb = _eye_to_rgb(frame.left, frame.width, frame.height, self._scale)
+            with self._lock:
+                self._latest = (rgb, frame)
 
     def get(self):
-        """Return the latest (rgb, raw_frame) or None."""
+        """Return the latest (rgb, frame) or None."""
         with self._lock:
             latest = self._latest
             self._latest = None
@@ -535,7 +532,7 @@ def _run_demo_ovd(args):
                 )
 
                 if plotter is not None:
-                    w2c = client.get_extrinsics(raw_frame)
+                    w2c = client.get_extrinsics(raw_frame, eye=0)
                     c2w = np.linalg.inv(w2c).astype(np.float32)
                     pts = deproject_to_world(depth_m, K, c2w, stride=args.plot_stride)
                     plotter.add_frame(pts)

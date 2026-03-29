@@ -1,0 +1,6 @@
+[submodule "libs/ultralytics"]
+	path = libs/ultralytics
+	url = https://github.com/ultralytics/ultralytics
+[submodule "libs/nvblox"]
+	path = libs/nvblox
+	url = https://github.com/nvidia-isaac/nvblox

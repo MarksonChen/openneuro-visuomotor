@@ -42,7 +42,7 @@ def auto_dtype(device: torch.device) -> torch.dtype:
 class FPSTracker:
     """Exponential moving average FPS counter."""
 
-    def __init__(self, smoothing: float = 0.9):
+    def __init__(self, smoothing: float = 0.5):
         self._smoothing = smoothing
         self._t0: float | None = None
         self._fps: float | None = None
