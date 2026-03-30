@@ -1,39 +1,31 @@
 #!/usr/bin/env python3
 """
-Depth estimation server -- FFS stereo depth + nvblox TSDF over FastAPI.
+FFS stereo depth + nvblox TSDF fusion over WebSocket.
 
-Runs on a GPU-equipped cloud instance (RunPod, Lambda, etc.).
-The client sends stereo image pairs + camera poses; the server returns
-fused depth maps (D_live from FFS, D_map from TSDF sphere-tracing).
+Runs on a GPU-equipped cloud instance (vast.ai, RunPod, Lambda, etc.).
+The client opens a WebSocket, sends an INIT message with camera + TSDF
+config, then streams stereo frames.  The server returns TSDF-fused depth
+maps (and optionally live FFS depth + resized stereo JPEGs).
 
 Endpoints:
-    POST   /session                  Create session (camera + TSDF config)
-    POST   /session/{sid}/frame      Process a stereo frame -> D_live + D_map
-    POST   /session/{sid}/decay      Run TSDF weight decay
-    POST   /session/{sid}/clear      Clear the TSDF map
-    GET    /session/{sid}/info       Session stats (frame count, blocks, VRAM)
-    DELETE /session/{sid}            Delete session and free GPU memory
-    GET    /health                   Server health check
+    GET       /health   Server health / VRAM stats
+    WebSocket /ws       Main processing endpoint (binary protocol)
 
-Install:
-    pip install fastapi uvicorn python-multipart
+Protocol: see depth_ws_protocol.py
 
 Run:
-    python depth_estimation_server.py --model_path /path/to/ffs_model.pth
-    python depth_estimation_server.py --port 8080 --host 0.0.0.0
+    python depth_estimation_ws_server.py --model_path /path/to/ffs.pth
+    python depth_estimation_ws_server.py --port 8080 --host 0.0.0.0
 """
 
 from __future__ import annotations
 
-import io
+import asyncio
 import os
 import sys
-import json
-import uuid
 import argparse
 import logging
-from dataclasses import dataclass, field
-from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 os.environ.setdefault("GLOG_minloglevel", "1")
 
@@ -41,12 +33,11 @@ import numpy as np
 import cv2
 import torch
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.responses import Response
-from pydantic import BaseModel
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from contextlib import asynccontextmanager
 
 # ---------------------------------------------------------------------------
-# Path setup (same as demos -- assumes codebase layout is intact)
+# Path setup
 # ---------------------------------------------------------------------------
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -65,7 +56,9 @@ from nvblox_torch.projective_integrator_types import (  # noqa: E402
 )
 from nvblox_torch.rendering import render_depth_image  # noqa: E402
 
-logger = logging.getLogger("depth_server")
+import depth_ws_protocol as proto  # noqa: E402
+
+logger = logging.getLogger("depth_ws_server")
 
 WEIGHTING_MODES = {
     "constant": "kConstantWeight",
@@ -75,7 +68,7 @@ WEIGHTING_MODES = {
 
 
 # ---------------------------------------------------------------------------
-# Camera params (server-side -- no ovd_client dependency)
+# Camera params
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -85,8 +78,6 @@ class CameraParams:
     cx: float
     cy: float
     baseline: float
-    K: np.ndarray = field(init=False, repr=False)
-    K_torch: torch.Tensor = field(init=False, repr=False)
 
     def __post_init__(self):
         self.K = np.array(
@@ -97,7 +88,7 @@ class CameraParams:
 
 
 # ---------------------------------------------------------------------------
-# FFS depth estimator (from object_estimation_demo)
+# FFS depth estimator
 # ---------------------------------------------------------------------------
 
 class FFSDepthEstimator:
@@ -150,7 +141,7 @@ class FFSDepthEstimator:
                 test_mode=True,
                 optimize_build_volume="pytorch1",
             )
-        disp = self._padder.unpad(disp.float()).reshape(H, W)
+        disp = self._padder.unpad(disp.float()).detach().reshape(H, W)
 
         depth = torch.where(disp > 1e-3,
                             (cam.fx * cam.baseline) / disp,
@@ -162,7 +153,7 @@ class FFSDepthEstimator:
 
 
 # ---------------------------------------------------------------------------
-# TSDF mapper (from object_estimation_demo)
+# TSDF mapper
 # ---------------------------------------------------------------------------
 
 class TSDFMap:
@@ -240,63 +231,33 @@ class TSDFMap:
 
 
 # ---------------------------------------------------------------------------
-# Session state
+# Session (per-connection state)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Session:
-    id: str
     cam: CameraParams
     tsdf: TSDFMap
     width: int
     height: int
     min_depth: float
     max_depth: float
+    render_max_steps: int
+    jpeg_quality: int
     frame_count: int = 0
 
 
-sessions: dict[str, Session] = {}
-
-
 # ---------------------------------------------------------------------------
-# Request / response models
+# VRAM helpers
 # ---------------------------------------------------------------------------
 
-class CreateSessionRequest(BaseModel):
-    fx: float
-    fy: float
-    cx: float
-    cy: float
-    baseline: float
-    width: int
-    height: int
-    min_depth: float = 0.2
-    max_depth: float = 10.0
-    voxel_size: float = 0.05
-    max_integ_dist: float = 10.0
-    trunc_dist_vox: float = 3.0
-    max_weight: float = 3.0
-    weighting_mode: str = "constant"
-    invalid_depth_decay: float = 0.9
-    mesh_min_weight: float = 0.1
-    no_mesh_weld: bool = False
-    decay_factor: float = 0.95
-    decay_threshold: float = 0.001
-
-
-# ---------------------------------------------------------------------------
-# Depth packing
-# ---------------------------------------------------------------------------
-
-def pack_depths(d_live: np.ndarray, d_map: np.ndarray) -> bytes:
-    """Compress two depth maps into a single .npz payload (float16)."""
-    buf = io.BytesIO()
-    np.savez_compressed(
-        buf,
-        d_live=d_live.astype(np.float16),
-        d_map=d_map.astype(np.float16),
-    )
-    return buf.getvalue()
+def _vram_info() -> tuple[float, float]:
+    """Return (used_mb, total_mb). (0, 0) if not CUDA."""
+    try:
+        free, total = torch.cuda.mem_get_info()
+        return (total - free) / (1024 * 1024), total / (1024 * 1024)
+    except Exception:
+        return 0.0, 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -305,175 +266,224 @@ def pack_depths(d_live: np.ndarray, d_map: np.ndarray) -> bytes:
 
 _ffs: FFSDepthEstimator | None = None
 _device: torch.device = torch.device("cpu")
-_server_args = None  # Set in __main__ before uvicorn.run
+_gpu_lock: asyncio.Lock | None = None
+_server_args = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _ffs, _device
+    global _ffs, _device, _gpu_lock
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.autograd.set_grad_enabled(False)
+    _gpu_lock = asyncio.Lock()
     logger.info("Loading FFS model from %s on %s",
                 _server_args.model_path, _device)
     _ffs = FFSDepthEstimator(
         _server_args.model_path, _device,
         _server_args.valid_iters, _server_args.max_disp,
     )
-    logger.info("FFS model loaded -- server ready")
+    logger.info("FFS model loaded — warming up CUDA kernels …")
+    _dummy_cam = CameraParams(fx=320, fy=320, cx=256, cy=256, baseline=0.063)
+    _ffs.estimate(
+        np.zeros((512, 512, 3), dtype=np.uint8),
+        np.zeros((512, 512, 3), dtype=np.uint8),
+        _dummy_cam, 0.2, 10.0,
+    )
+    logger.info("Warmup done — server ready")
     yield
-    sessions.clear()
 
 
-app = FastAPI(title="Depth Estimation Server", lifespan=lifespan)
+app = FastAPI(title="Depth Estimation WS Server", lifespan=lifespan)
 
 
 @app.get("/health")
 async def health():
-    vram_used = vram_total = 0.0
-    try:
-        free, total = torch.cuda.mem_get_info()
-        vram_used = (total - free) / (1024 * 1024)
-        vram_total = total / (1024 * 1024)
-    except Exception:
-        pass
+    used, total = _vram_info()
     return {
         "status": "ok",
         "device": str(_device),
-        "sessions": len(sessions),
-        "vram_used_mb": round(vram_used, 1),
-        "vram_total_mb": round(vram_total, 1),
+        "vram_used_mb": round(used, 1),
+        "vram_total_mb": round(total, 1),
     }
 
 
-@app.post("/session")
-async def create_session(req: CreateSessionRequest):
-    sid = uuid.uuid4().hex[:8]
-    cam = CameraParams(
-        fx=req.fx, fy=req.fy, cx=req.cx, cy=req.cy,
-        baseline=req.baseline,
-    )
-    tsdf = TSDFMap(
-        voxel_size=req.voxel_size,
-        max_integ_dist=req.max_integ_dist,
-        trunc_dist_vox=req.trunc_dist_vox,
-        max_weight=req.max_weight,
-        weighting_mode=req.weighting_mode,
-        invalid_depth_decay=req.invalid_depth_decay,
-        mesh_min_weight=req.mesh_min_weight,
-        no_mesh_weld=req.no_mesh_weld,
-        decay_factor=req.decay_factor,
-        decay_threshold=req.decay_threshold,
-    )
-    sessions[sid] = Session(
-        id=sid, cam=cam, tsdf=tsdf,
-        width=req.width, height=req.height,
-        min_depth=req.min_depth, max_depth=req.max_depth,
-    )
-    logger.info("Session %s: %dx%d voxel=%.3fm", sid, req.width, req.height,
-                req.voxel_size)
-    return {"session_id": sid}
+# ---------------------------------------------------------------------------
+# Frame processing (runs in thread via asyncio.to_thread)
+# ---------------------------------------------------------------------------
 
+def _process_frame(
+    session: Session,
+    left_jpeg: bytes,
+    right_jpeg: bytes,
+    pose: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, bytes | None, bytes | None, bool]:
+    """Run FFS + TSDF integrate + render.  Returns numpy arrays on CPU."""
+    cam = session.cam
 
-@app.post("/session/{sid}/frame")
-async def process_frame(
-    sid: str,
-    left_image: UploadFile = File(...),
-    right_image: UploadFile = File(...),
-    pose: str = Form(...),
-    render_max_steps: int = Form(100),
-):
-    """Process one stereo frame: FFS depth + TSDF integrate + render.
-
-    Returns binary .npz with float16 arrays ``d_live`` and ``d_map``.
-    """
-    s = sessions.get(sid)
-    if s is None:
-        raise HTTPException(404, f"Session {sid} not found")
-
-    # Decode JPEG images -> RGB numpy
-    left_bytes = await left_image.read()
-    right_bytes = await right_image.read()
-
+    # Decode JPEGs → RGB
     left_rgb = cv2.cvtColor(
-        cv2.imdecode(np.frombuffer(left_bytes, np.uint8), cv2.IMREAD_COLOR),
+        cv2.imdecode(np.frombuffer(left_jpeg, np.uint8), cv2.IMREAD_COLOR),
         cv2.COLOR_BGR2RGB,
     )
     right_rgb = cv2.cvtColor(
-        cv2.imdecode(np.frombuffer(right_bytes, np.uint8), cv2.IMREAD_COLOR),
+        cv2.imdecode(np.frombuffer(right_jpeg, np.uint8), cv2.IMREAD_COLOR),
         cv2.COLOR_BGR2RGB,
     )
-
-    # Parse camera-to-world pose (4x4 row-major)
-    t_w_c = torch.tensor(json.loads(pose), dtype=torch.float32).reshape(4, 4)
-
     H, W = left_rgb.shape[:2]
 
-    # 1. FFS stereo -> D_live
-    D_live = _ffs.estimate(
-        left_rgb, right_rgb, s.cam, s.min_depth, s.max_depth,
-    )
+    t_w_c = torch.tensor(pose, dtype=torch.float32)
 
-    # 2. TSDF integrate (depth + colour)
+    # 1. FFS → D_live
+    D_live = _ffs.estimate(left_rgb, right_rgb, cam,
+                           session.min_depth, session.max_depth)
+
+    # 2. TSDF integrate
     color_gpu = torch.as_tensor(left_rgb, device=_device)
-    s.tsdf.integrate(D_live, color_gpu, t_w_c, s.cam)
+    session.tsdf.integrate(D_live, color_gpu, t_w_c, cam)
 
-    # 3. Sphere-trace TSDF -> D_map (use actual image dims, not session dims)
-    D_map = s.tsdf.render_depth(t_w_c, s.cam, H, W, render_max_steps)
+    # 3. Sphere-trace → D_map
+    D_map = session.tsdf.render_depth(t_w_c, cam, H, W,
+                                      session.render_max_steps)
 
-    s.frame_count += 1
+    session.frame_count += 1
 
-    return Response(
-        content=pack_depths(D_live.cpu().numpy(), D_map.cpu().numpy()),
-        media_type="application/x-numpy-npz",
-    )
+    d_map_np = D_map.detach().cpu().numpy()
+    d_live_np = D_live.detach().cpu().numpy()
 
+    # Encode resized stereo back as JPEG for client
+    q = session.jpeg_quality
+    left_bgr = cv2.cvtColor(left_rgb, cv2.COLOR_RGB2BGR)
+    right_bgr = cv2.cvtColor(right_rgb, cv2.COLOR_RGB2BGR)
+    _, left_out = cv2.imencode(".jpg", left_bgr,
+                               [cv2.IMWRITE_JPEG_QUALITY, q])
+    _, right_out = cv2.imencode(".jpg", right_bgr,
+                                [cv2.IMWRITE_JPEG_QUALITY, q])
 
-@app.post("/session/{sid}/decay")
-async def decay_session(sid: str):
-    s = sessions.get(sid)
-    if s is None:
-        raise HTTPException(404, f"Session {sid} not found")
-    s.tsdf.decay()
-    return {"ok": True}
+    # VRAM check
+    used, total = _vram_info()
+    vram_warn = (_server_args.vram_warning_mb > 0
+                 and used > _server_args.vram_warning_mb)
 
-
-@app.post("/session/{sid}/clear")
-async def clear_session(sid: str):
-    s = sessions.get(sid)
-    if s is None:
-        raise HTTPException(404, f"Session {sid} not found")
-    s.tsdf.clear()
-    return {"ok": True}
+    return d_map_np, d_live_np, bytes(left_out), bytes(right_out), vram_warn
 
 
-@app.get("/session/{sid}/info")
-async def session_info(sid: str):
-    s = sessions.get(sid)
-    if s is None:
-        raise HTTPException(404, f"Session {sid} not found")
-    vram_used = vram_total = 0.0
+# ---------------------------------------------------------------------------
+# WebSocket handler
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws")
+async def ws_handler(ws: WebSocket):
+    await ws.accept()
+    session: Session | None = None
+    logger.info("WebSocket connected")
+
     try:
-        free, total = torch.cuda.mem_get_info()
-        vram_used = (total - free) / (1024 * 1024)
-        vram_total = total / (1024 * 1024)
+        # ---- Wait for INIT --------------------------------------------------
+        init_data = await ws.receive_bytes()
+        tag = proto.msg_tag(init_data)
+        if tag != proto.MSG_INIT:
+            await ws.send_bytes(
+                proto.pack_error(f"Expected INIT (0x01), got 0x{tag:02x}"))
+            await ws.close()
+            return
+
+        cfg = proto.unpack_init(init_data)
+        cam = CameraParams(
+            fx=cfg["fx"], fy=cfg["fy"],
+            cx=cfg["cx"], cy=cfg["cy"],
+            baseline=cfg["baseline"],
+        )
+        tsdf = TSDFMap(
+            voxel_size=cfg.get("voxel_size", 0.05),
+            max_integ_dist=cfg.get("max_integ_dist", 10.0),
+            trunc_dist_vox=cfg.get("trunc_dist_vox", 3.0),
+            max_weight=cfg.get("max_weight", 3.0),
+            weighting_mode=cfg.get("weighting_mode", "constant"),
+            invalid_depth_decay=cfg.get("invalid_depth_decay", 0.9),
+            mesh_min_weight=cfg.get("mesh_min_weight", 0.1),
+            no_mesh_weld=cfg.get("no_mesh_weld", False),
+            decay_factor=cfg.get("decay_factor", 0.95),
+            decay_threshold=cfg.get("decay_threshold", 0.001),
+        )
+        session = Session(
+            cam=cam, tsdf=tsdf,
+            width=cfg.get("width", 512),
+            height=cfg.get("height", 512),
+            min_depth=cfg.get("min_depth", 0.2),
+            max_depth=cfg.get("max_depth", 10.0),
+            render_max_steps=cfg.get("render_max_steps", 100),
+            jpeg_quality=cfg.get("jpeg_quality", 90),
+        )
+
+        used, total = _vram_info()
+        await ws.send_bytes(proto.pack_init_ack({
+            "status": "ok",
+            "vram_used_mb": round(used, 1),
+            "vram_total_mb": round(total, 1),
+        }))
+        logger.info("Session created: %dx%d voxel=%.3fm",
+                     session.width, session.height,
+                     cfg.get("voxel_size", 0.05))
+
+        # ---- Message loop ----------------------------------------------------
+        while True:
+            data = await ws.receive_bytes()
+            tag = proto.msg_tag(data)
+
+            if tag == proto.MSG_FRAME:
+                left_jpeg, right_jpeg, pose = proto.unpack_frame(data)
+                try:
+                    async with _gpu_lock:
+                        d_map, d_live, lj, rj, vwarn = (
+                            await asyncio.to_thread(
+                                _process_frame, session,
+                                left_jpeg, right_jpeg, pose,
+                            )
+                        )
+                    result = proto.pack_frame_result(
+                        height=d_map.shape[0],
+                        width=d_map.shape[1],
+                        d_map=d_map,
+                        d_live=d_live,
+                        left_jpeg=lj,
+                        right_jpeg=rj,
+                        vram_warning=vwarn,
+                    )
+                    await ws.send_bytes(result)
+                except torch.cuda.OutOfMemoryError:
+                    logger.warning("CUDA OOM -- clearing TSDF map")
+                    session.tsdf.clear()
+                    await ws.send_bytes(
+                        proto.pack_error("CUDA OOM: map cleared"))
+                except Exception as exc:
+                    logger.exception("Frame processing error")
+                    await ws.send_bytes(proto.pack_error(str(exc)))
+
+            elif tag == proto.MSG_DECAY:
+                session.tsdf.decay()
+                await ws.send_bytes(proto.pack_decay_ack())
+
+            elif tag == proto.MSG_CLEAR:
+                session.tsdf.clear()
+                await ws.send_bytes(proto.pack_clear_ack())
+
+            elif tag == proto.MSG_CLOSE:
+                logger.info("Client sent CLOSE")
+                break
+
+            else:
+                await ws.send_bytes(
+                    proto.pack_error(f"Unknown tag 0x{tag:02x}"))
+
+    except WebSocketDisconnect:
+        logger.info("WebSocket disconnected")
     except Exception:
-        pass
-    return {
-        "session_id": sid,
-        "frame_count": s.frame_count,
-        "tsdf_blocks": s.tsdf.num_blocks(),
-        "vram_used_mb": round(vram_used, 1),
-        "vram_total_mb": round(vram_total, 1),
-    }
-
-
-@app.delete("/session/{sid}")
-async def delete_session(sid: str):
-    s = sessions.pop(sid, None)
-    if s is None:
-        raise HTTPException(404, f"Session {sid} not found")
-    s.tsdf.clear()
-    return {"ok": True}
+        logger.exception("WebSocket handler error")
+    finally:
+        if session is not None:
+            session.tsdf.clear()
+            logger.info("Session cleaned up (%d frames processed)",
+                        session.frame_count)
 
 
 # ---------------------------------------------------------------------------
@@ -482,7 +492,7 @@ async def delete_session(sid: str):
 
 def parse_args():
     ap = argparse.ArgumentParser(
-        description="FFS + nvblox depth estimation server",
+        description="FFS + nvblox TSDF depth server (WebSocket)",
     )
     default_model = os.path.join(
         _PROJECT_ROOT, "ffs", "weights", "23-36-37",
@@ -496,6 +506,8 @@ def parse_args():
                     help="FFS maximum disparity search range.")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--vram_warning_mb", type=float, default=7000,
+                    help="Warn client when VRAM usage exceeds this (MB).")
     return ap.parse_args()
 
 
@@ -507,4 +519,5 @@ if __name__ == "__main__":
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
     _server_args = parse_args()
-    uvicorn.run(app, host=_server_args.host, port=_server_args.port)
+    uvicorn.run(app, host=_server_args.host, port=_server_args.port,
+                ws_max_size=16 * 1024 * 1024)  # 16 MB

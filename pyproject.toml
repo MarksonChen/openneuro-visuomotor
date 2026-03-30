@@ -17,9 +17,9 @@ dependencies = [
     "python-dotenv>=1.2.1",
     "sounddevice>=0.5.5",
     "sse-starlette>=3.2.0",
-    "torch>=2.10.0",
-    "torchaudio>=2.10.0",
-    "torchvision>=0.25.0",
+    "torch==2.9.1",
+    "torchaudio==2.9.1",
+    "torchvision==0.24.1",
     "transformers>=5.1.0",
     "types-requests>=2.32.4.20260107",
     "uvicorn[standard]>=0.30.0",
@@ -45,23 +45,23 @@ ignore_missing_imports = true
 index-strategy = "unsafe-best-match"
 override-dependencies = [
     "numpy>=2.4.2",
-    "torch>=2.10.0",
+    "torch==2.9.1",
     "open3d>=0.18; python_version < '3.13'",  # no cp313 wheel yet
 ]
 
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
-torchaudio = { index = "pytorch-cu128" }
-torchvision = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu130" }
+torchaudio = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
 depth-anything-3 = { git = "https://github.com/MarksonChen/Depth-Anything-3.git" }
 fast-foundation-stereo = { git = "https://github.com/MarksonChen/Fast-FoundationStereo.git" }
-nvblox-torch = { path = "dist/nvblox_torch-0.0.9.dev1+cu12ubuntu22-py3-none-any.whl" }
+nvblox-torch = { url = "https://github.com/nvidia-isaac/nvblox/releases/download/v0.0.9/nvblox_torch-0.0.9+cu13ubuntu24-py3-none-linux_x86_64.whl" }
 
 [dependency-groups]
 dev = [
