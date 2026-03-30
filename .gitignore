@@ -7,7 +7,6 @@ wheels/
 *.egg-info
 
 *.pt
-/libs/
 
 # Virtual environments
 .venv

@@ -13,7 +13,7 @@ Run:
     uv run nvblox/nvblox_demo.py --mesh_every 10 --save mesh.ply
 
     DISPLAY=:0 WAYLAND_DISPLAY= PATH=/usr/local/cuda-12.8/bin:$PATH \
-        PYTHONPATH=libs/nvblox/nvblox_torch uv run nvblox/nvblox_demo.py \
+        uv run nvblox/nvblox_demo.py \
         --scale 1.0 --valid_iters 4 --max_disp 96 --voxel_size 0.05 \
         --min_depth 0.2 --max_depth 10.0 --max_integ_dist 10.0 \
         --trunc_dist_vox 3 --max_weight 2.0 --weighting_mode constant \
@@ -60,17 +60,14 @@ import cv2
 import torch
 
 # ---------------------------------------------------------------------------
-# Path setup — mirrors ffs_demo.py
+# Path setup
 # ---------------------------------------------------------------------------
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-_NVBLOX_TORCH_ROOT = os.path.join(_PROJECT_ROOT, "libs", "nvblox", "nvblox_torch")
 
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
-if _NVBLOX_TORCH_ROOT not in sys.path:
-    sys.path.insert(0, _NVBLOX_TORCH_ROOT)
 
 from core.utils.utils import InputPadder          # noqa: E402
 from Utils import vis_disparity                    # noqa: E402

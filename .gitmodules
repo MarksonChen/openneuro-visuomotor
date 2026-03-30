@@ -4,3 +4,6 @@
 [submodule "libs/nvblox"]
 	path = libs/nvblox
 	url = https://github.com/nvidia-isaac/nvblox
+[submodule "libs/Fast-FoundationStereo"]
+	path = libs/Fast-FoundationStereo
+	url = https://github.com/NVlabs/Fast-FoundationStereo

@@ -3,7 +3,7 @@ name = "openneuro"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115.0",
     "litellm>=1.81.8",
@@ -31,6 +31,9 @@ dependencies = [
     "fast-foundation-stereo",
     "triton-windows; sys_platform == 'win32'",
     "ultralytics>=8.4.24",
+    "nvblox-torch",
+    "httpx>=0.28.0",
+    "python-multipart>=0.0.20",
 ]
 
 [tool.mypy]
@@ -40,7 +43,12 @@ ignore_missing_imports = true
 
 [tool.uv]
 index-strategy = "unsafe-best-match"
-override-dependencies = ["numpy>=2.4.2"]
+override-dependencies = [
+    "numpy>=2.4.2",
+    "torch>=2.10.0",
+    "open3d>=0.18; python_version < '3.13'",  # no cp313 wheel yet
+]
+
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -53,6 +61,7 @@ torchaudio = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 depth-anything-3 = { git = "https://github.com/MarksonChen/Depth-Anything-3.git" }
 fast-foundation-stereo = { git = "https://github.com/MarksonChen/Fast-FoundationStereo.git" }
+nvblox-torch = { path = "dist/nvblox_torch-0.0.9.dev1+cu12ubuntu22-py3-none-any.whl" }
 
 [dependency-groups]
 dev = [
